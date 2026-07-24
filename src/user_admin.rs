@@ -1,0 +1,531 @@
+//! Управление локальными пользователями (admin): список, создание, изменение
+//! роли/активности, смена пароля, удаление. Дополняют вход по логину/паролю
+//! (break-glass, когда ЕЛК недоступен). username = identity (created_by).
+/// Отметка времени для событий админки (тот же формат, что в каталоге).
+fn now_str() -> String {
+    chrono::Local::now()
+        .format("%d.%m.%Y, %H:%M:%S")
+        .to_string()
+}
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use uuid::Uuid;
+
+use crate::dto::{
+    CreateOidcRoleGrantRequest, CreateTokenRequest, CreateUserRequest, LocalUserView,
+    LoginEventView, OidcRoleGrantView, RegistrationTokenView, SetPasswordRequest,
+    UpdateUserRequest,
+};
+use airegistry_kernel::AppState;
+use airegistry_kernel::domain::access::{AuthUser, Role};
+use airegistry_kernel::domain::models::{
+    LocalUser, LocalUserNew, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
+    RegistrationTokenNew,
+};
+use airegistry_kernel::error::{ApiResult, AppError};
+use airegistry_kernel::session::CurrentUser;
+
+fn require_admin(user: &AuthUser) -> ApiResult<()> {
+    if user.role.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    if user.role != Role::Admin {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
+}
+
+fn view(u: LocalUser) -> LocalUserView {
+    LocalUserView {
+        id: u.id,
+        username: u.username,
+        name: u.name,
+        email: u.email,
+        role: u.role,
+        active: u.active,
+        created_at: u.created_at.to_rfc3339(),
+        created_by: u.created_by,
+        source: u.source,
+    }
+}
+
+/// Валидная назначаемая роль (не гость) → машинный ключ.
+pub fn valid_role(s: &str) -> ApiResult<String> {
+    match Role::parse(s) {
+        Some(r) if !r.is_guest() => Ok(r.key().to_string()),
+        _ => Err(AppError::BadRequest("Недопустимая роль".into())),
+    }
+}
+
+/// Минимальные требования к паролю.
+pub fn check_password(p: &str) -> ApiResult<()> {
+    if p.chars().count() < 8 {
+        return Err(AppError::BadRequest(
+            "Пароль должен быть не короче 8 символов".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Нормализация логина: нижний регистр, латиница/цифры/`._-@`.
+pub fn norm_username(s: &str) -> ApiResult<String> {
+    let u = s.trim().to_lowercase();
+    if u.is_empty()
+        || !u
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
+    {
+        return Err(AppError::BadRequest(
+            "Логин: латинские буквы, цифры и символы . _ - @".into(),
+        ));
+    }
+    Ok(u)
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/admin/users", tag = "setup",
+    description = "Список локальных пользователей (admin).",
+    responses((status = 200, body = [LocalUserView]), (status = 401), (status = 403))
+)]
+pub async fn list_users(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<LocalUserView>>> {
+    require_admin(&user)?;
+    let users = state.list_local_users().await?;
+    Ok(Json(users.into_iter().map(view).collect()))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/admin/users", tag = "setup",
+    description = "Создать локального пользователя с начальным паролем (admin).",
+    request_body = CreateUserRequest,
+    responses((status = 201, body = LocalUserView), (status = 400), (status = 401), (status = 403), (status = 409))
+)]
+pub async fn create_user(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<CreateUserRequest>,
+) -> ApiResult<(StatusCode, Json<LocalUserView>)> {
+    require_admin(&user)?;
+    let username = norm_username(&req.username)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("Имя обязательно".into()));
+    }
+    let role = valid_role(&req.role)?;
+    check_password(&req.password)?;
+    let email = req
+        .email
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty());
+    let created = state
+        .create_local_user(LocalUserNew {
+            username,
+            name,
+            email,
+            role,
+            password_hash: password_auth::generate_hash(&req.password),
+            created_by: user.sub.clone(),
+        })
+        .await?;
+    notify_user_changed(&created.username, &user);
+    Ok((StatusCode::CREATED, Json(view(created))))
+}
+
+#[utoipa::path(
+    patch, path = "/api/v1/admin/users/{id}", tag = "setup",
+    description = "Изменить имя/роль/активность локального пользователя (admin).",
+    params(("id" = Uuid, Path,)),
+    request_body = UpdateUserRequest,
+    responses((status = 200, body = LocalUserView), (status = 400), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn update_user(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateUserRequest>,
+) -> ApiResult<Json<LocalUserView>> {
+    require_admin(&user)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("Имя обязательно".into()));
+    }
+    let role = valid_role(&req.role)?;
+    let users = state.list_local_users().await?;
+    let target = users
+        .iter()
+        .find(|u| u.id == id)
+        .ok_or(AppError::NotFound)?
+        .clone();
+    // Защита от самоблокировки: нельзя снять с себя админа или деактивировать себя.
+    if target.username == user.sub && (!req.active || role != Role::Admin.key()) {
+        return Err(AppError::BadRequest(
+            "Нельзя снять роль администратора или деактивировать собственную учётную запись".into(),
+        ));
+    }
+    // Смена логина: нормализуем, проверяем уникальность, переносим ссылки владения.
+    let new_username = match &req.username {
+        Some(u) => norm_username(u)?,
+        None => target.username.clone(),
+    };
+    if new_username != target.username {
+        if users
+            .iter()
+            .any(|x| x.id != id && x.username == new_username)
+        {
+            return Err(AppError::BadRequest("Такой логин уже занят".into()));
+        }
+        state
+            .reassign_identity(&target.username, &new_username)
+            .await?;
+    }
+    // Почта: отсутствует — не трогаем; пустая — очищаем; иначе — ставим (в нижнем регистре).
+    let email = match &req.email {
+        Some(e) => {
+            let t = e.trim().to_lowercase();
+            (!t.is_empty()).then_some(t)
+        }
+        None => target.email.clone(),
+    };
+    let updated = state
+        .update_local_user(id, new_username, name, email, role, req.active)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // Live-обновление: админам — перерисовать список, затронутому пользователю
+    // (по логину в code) — перечитать /me, если сменили роль/активность.
+    notify_user_changed(&updated.username, &user);
+    Ok(Json(view(updated)))
+}
+
+/// Публикует событие «пользователь изменён» в шину live-обновлений.
+fn notify_user_changed(username: &str, actor: &AuthUser) {
+    airegistry_kernel::events::publish(airegistry_kernel::events::Event::admin(
+        "user.changed",
+        username.to_string(),
+        actor.name.clone(),
+        now_str(),
+    ));
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/admin/users/{id}/logins", tag = "setup",
+    description = "Журнал входов пользователя (браузер/ОС/IP/метод/успех), свежие сначала. Admin.",
+    params(("id" = Uuid, Path,)),
+    responses((status = 200, body = [LoginEventView]), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn user_logins(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Vec<crate::dto::LoginEventView>>> {
+    require_admin(&user)?;
+    let target = state
+        .list_local_users()
+        .await?
+        .into_iter()
+        .find(|u| u.id == id)
+        .ok_or(AppError::NotFound)?;
+    let events = state.list_login_events(&target.username, 100).await?;
+    Ok(Json(
+        events
+            .into_iter()
+            .map(crate::dto::LoginEventView::of)
+            .collect(),
+    ))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/admin/users/{id}/totp-reset", tag = "setup",
+    description = "Сбросить (отключить) двухфакторную аутентификацию пользователя (admin).",
+    params(("id" = Uuid, Path,)),
+    responses((status = 204), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn reset_user_totp(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    require_admin(&user)?;
+    let target = state
+        .list_local_users()
+        .await?
+        .into_iter()
+        .find(|u| u.id == id)
+        .ok_or(AppError::NotFound)?;
+    state.delete_user_totp(&target.username).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/admin/users/{id}/password", tag = "setup",
+    description = "Сменить пароль локального пользователя (admin).",
+    params(("id" = Uuid, Path,)),
+    request_body = SetPasswordRequest,
+    responses((status = 204), (status = 400), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn set_password(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SetPasswordRequest>,
+) -> ApiResult<StatusCode> {
+    require_admin(&user)?;
+    check_password(&req.password)?;
+    let hash = password_auth::generate_hash(&req.password);
+    if state.set_local_user_password(id, hash).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
+#[utoipa::path(
+    delete, path = "/api/v1/admin/users/{id}", tag = "setup",
+    description = "Удалить локального пользователя (admin).",
+    params(("id" = Uuid, Path,)),
+    responses((status = 204), (status = 400), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn delete_user(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    require_admin(&user)?;
+    let target = state
+        .list_local_users()
+        .await?
+        .into_iter()
+        .find(|u| u.id == id);
+    // Нельзя удалить самого себя (защита от самоблокировки).
+    if let Some(u) = &target
+        && u.username == user.sub
+    {
+        return Err(AppError::BadRequest(
+            "Нельзя удалить собственную учётную запись".into(),
+        ));
+    }
+    if state.delete_local_user(id).await? {
+        if let Some(u) = target {
+            notify_user_changed(&u.username, &user);
+        }
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
+/// Случайный токен ссылки регистрации (256 бит энтропии из двух UUID v4).
+pub fn gen_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// Представление ссылки регистрации со статусом (active/used/expired).
+pub fn token_view(t: RegistrationToken) -> RegistrationTokenView {
+    let status = if t.used_at.is_some() {
+        "used"
+    } else if t.expires_at <= chrono::Utc::now() {
+        "expired"
+    } else {
+        "active"
+    };
+    RegistrationTokenView {
+        id: t.id,
+        token: t.token,
+        role: t.role,
+        note: t.note,
+        expires_at: t.expires_at.to_rfc3339(),
+        created_at: t.created_at.to_rfc3339(),
+        created_by: t.created_by,
+        status: status.to_string(),
+        used_by: t.used_by,
+    }
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/admin/registration-tokens", tag = "setup",
+    description = "Список ссылок регистрации (admin).",
+    responses((status = 200, body = [RegistrationTokenView]), (status = 401), (status = 403))
+)]
+pub async fn list_tokens(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<RegistrationTokenView>>> {
+    require_admin(&user)?;
+    let tokens = state.list_registration_tokens().await?;
+    Ok(Json(tokens.into_iter().map(token_view).collect()))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/admin/registration-tokens", tag = "setup",
+    description = "Создать одноразовую ссылку регистрации с ролью (admin).",
+    request_body = CreateTokenRequest,
+    responses((status = 201, body = RegistrationTokenView), (status = 400), (status = 401), (status = 403))
+)]
+pub async fn create_token(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<CreateTokenRequest>,
+) -> ApiResult<(StatusCode, Json<RegistrationTokenView>)> {
+    require_admin(&user)?;
+    let role = valid_role(&req.role)?;
+    let days = req.expires_days.unwrap_or(7).clamp(1, 90);
+    let expires_at = chrono::Utc::now() + chrono::Duration::days(days);
+    let note = req
+        .note
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    let created = state
+        .create_registration_token(RegistrationTokenNew {
+            token: gen_token(),
+            role,
+            note,
+            expires_at,
+            created_by: user.sub.clone(),
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(token_view(created))))
+}
+
+#[utoipa::path(
+    delete, path = "/api/v1/admin/registration-tokens/{id}", tag = "setup",
+    description = "Отозвать ссылку регистрации (admin).",
+    params(("id" = Uuid, Path,)),
+    responses((status = 204), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn delete_token(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    require_admin(&user)?;
+    if state.delete_registration_token(id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
+pub fn grant_view(g: OidcRoleGrant) -> OidcRoleGrantView {
+    let status = if g.applied_at.is_some() {
+        "applied"
+    } else {
+        "pending"
+    };
+    OidcRoleGrantView {
+        id: g.id,
+        username: g.username,
+        role: g.role,
+        note: g.note,
+        status: status.to_string(),
+        applied_at: g.applied_at.map(|t| t.to_rfc3339()),
+        created_at: g.created_at.to_rfc3339(),
+        created_by: g.created_by,
+    }
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/admin/oidc-role-grants", tag = "setup",
+    description = "Список предназначенных ролей ЕЛК «логин → роль» (admin).",
+    responses((status = 200, body = [OidcRoleGrantView]), (status = 401), (status = 403))
+)]
+pub async fn list_oidc_grants(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<OidcRoleGrantView>>> {
+    require_admin(&user)?;
+    let grants = state.list_oidc_role_grants().await?;
+    Ok(Json(grants.into_iter().map(grant_view).collect()))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/admin/oidc-role-grants", tag = "setup",
+    description = "Заранее назначить роль будущему пользователю ЕЛК по логину (admin).",
+    request_body = CreateOidcRoleGrantRequest,
+    responses((status = 201, body = OidcRoleGrantView), (status = 400), (status = 401), (status = 403), (status = 409))
+)]
+pub async fn create_oidc_grant(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<CreateOidcRoleGrantRequest>,
+) -> ApiResult<(StatusCode, Json<OidcRoleGrantView>)> {
+    require_admin(&user)?;
+    let username = norm_username(&req.username)?;
+    let role = valid_role(&req.role)?;
+    // Правило применяется только к НОВЫМ пользователям ЕЛК. Если такой логин уже
+    // есть — роль назначается в списке пользователей, а правило не сработает.
+    if state
+        .list_local_users()
+        .await?
+        .iter()
+        .any(|u| u.username == username)
+    {
+        return Err(AppError::Conflict(
+            "Пользователь с таким логином уже есть — назначьте роль в списке пользователей".into(),
+        ));
+    }
+    if state
+        .list_oidc_role_grants()
+        .await?
+        .iter()
+        .any(|g| g.username == username && g.applied_at.is_none())
+    {
+        return Err(AppError::Conflict(
+            "Для этого логина уже задана предназначенная роль".into(),
+        ));
+    }
+    let note = req
+        .note
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    let created = state
+        .create_oidc_role_grant(OidcRoleGrantNew {
+            username,
+            role,
+            note,
+            created_by: user.sub.clone(),
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(grant_view(created))))
+}
+
+#[utoipa::path(
+    delete, path = "/api/v1/admin/oidc-role-grants/{id}", tag = "setup",
+    description = "Удалить предназначенную роль ЕЛК (admin).",
+    params(("id" = Uuid, Path,)),
+    responses((status = 204), (status = 401), (status = 403), (status = 404))
+)]
+pub async fn delete_oidc_grant(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    require_admin(&user)?;
+    if state.delete_oidc_role_grant(id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation() {
+        assert_eq!(norm_username(" E.Sokolova ").unwrap(), "e.sokolova");
+        assert!(norm_username("bad user!").is_err());
+        assert!(norm_username("").is_err());
+        assert_eq!(valid_role("author").unwrap(), "author");
+        assert_eq!(valid_role("Admin").unwrap(), "admin");
+        assert!(valid_role("guest").is_err()); // гость не назначается
+        assert!(valid_role("whatever").is_err());
+        assert!(check_password("1234567").is_err());
+        assert!(check_password("12345678").is_ok());
+    }
+}
