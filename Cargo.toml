@@ -40,3 +40,6 @@ totp-rs = { version = "5", features = ["qr", "gen_secret", "otpauth"] }
 woothee = "0.13"
 tracing = "0.1"
 async-trait = "0.1"
+# Свои таблицы учётных данных — плагин привозит их сам.
+diesel-async = { version = "0.9", features = ["postgres", "deadpool"] }
+diesel = { version = "2.3", default-features = false, features = ["postgres_backend", "uuid", "chrono", "serde_json"] }

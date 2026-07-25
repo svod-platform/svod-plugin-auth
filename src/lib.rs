@@ -13,6 +13,7 @@ pub mod dto;
 pub mod handlers;
 pub mod oidc;
 pub mod openapi;
+pub mod pg;
 pub mod setup;
 pub mod store;
 pub mod totp;
@@ -72,6 +73,7 @@ pub use oidc::OidcConfig;
 /// Плагин аутентификации и учётных записей.
 pub struct AuthPlugin;
 
+#[async_trait::async_trait]
 impl Plugin for AuthPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
@@ -92,8 +94,45 @@ impl Plugin for AuthPlugin {
         }
     }
 
+    fn wire(&self, platform: &AppState) {
+        // Справочник людей платформы закрывает плагин учёток: встроенные аккаунты
+        // ∪ активные локальные пользователи из БД. Хост об этом знать не должен.
+        let users = platform.require::<dyn store::UserRepo>();
+        airegistry_kernel::directory::set_provider(Box::new(move || {
+            let users = users.clone();
+            Box::pin(async move {
+                use airegistry_kernel::directory::DirectoryEntry;
+                let mut out = directory_entries();
+                if let Ok(local) = users.list_local_users().await {
+                    out.extend(
+                        local
+                            .into_iter()
+                            .filter(|u| u.active)
+                            .map(|u| DirectoryEntry {
+                                username: u.username,
+                                name: u.name,
+                                email: u.email,
+                                role: u.role,
+                            }),
+                    );
+                }
+                out
+            })
+        }));
+    }
+
     fn configure(&self, settings: &airegistry_kernel::domain::settings::Settings) {
         self.apply(settings);
+    }
+
+    /// Свои таблицы учёток — свои реализации портов.
+    async fn provide_ports(
+        &self,
+        storage: &airegistry_kernel::storage::Storage,
+        platform: &mut airegistry_kernel::platform::Platform,
+    ) -> anyhow::Result<()> {
+        pg::provide(storage, platform);
+        Ok(())
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {

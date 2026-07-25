@@ -1,0 +1,1229 @@
+//! Хранение учётных данных: локальные пользователи, журнал входов, TOTP,
+//! приглашения на регистрацию, роли из ЕЛК. Свои таблицы, свои запросы.
+//!
+//! Кто такие пользователи и как они входят — знание плагина входа. Другой
+//! проект может опираться только на внешнего провайдера и не иметь локальных
+//! учёток вовсе. Раньше строки и запросы жили в общем репозитории продукта
+//! вместе с двенадцатью чужими портами.
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use diesel::OptionalExtension;
+use diesel::prelude::*;
+use diesel_async::RunQueryDsl;
+use uuid::Uuid;
+
+use airegistry_kernel::error::{ApiResult, AppError};
+use airegistry_kernel::storage::{PgPool, Storage, internal};
+
+use crate::store::{
+    LocalUser, LocalUserAuth, LocalUserNew, LoginEvent, LoginEventNew, LoginEventRepo,
+    OidcGrantRepo, OidcRoleGrant, OidcRoleGrantNew, RegistrationRepo, RegistrationToken,
+    RegistrationTokenNew, TotpRepo, UserRepo, UserTotp,
+};
+
+diesel::table! {
+local_users (id) {
+    id -> Uuid,
+    username -> Text,
+    name -> Text,
+    email -> Nullable<Text>,
+    role -> Text,
+    password_hash -> Nullable<Text>,
+    active -> Bool,
+    created_at -> Timestamptz,
+    created_by -> Text,
+    source -> Text,
+}
+}
+
+diesel::table! {
+registration_tokens (id) {
+    id -> Uuid,
+    token -> Text,
+    role -> Text,
+    note -> Nullable<Text>,
+    expires_at -> Timestamptz,
+    used_at -> Nullable<Timestamptz>,
+    used_by -> Nullable<Text>,
+    created_by -> Text,
+    created_at -> Timestamptz,
+}
+}
+
+diesel::table! {
+oidc_role_grants (id) {
+    id -> Uuid,
+    username -> Text,
+    role -> Text,
+    note -> Nullable<Text>,
+    applied_at -> Nullable<Timestamptz>,
+    created_by -> Text,
+    created_at -> Timestamptz,
+}
+}
+
+diesel::table! {
+user_login_events (id) {
+    id -> Uuid,
+    username -> Text,
+    occurred_at -> Timestamptz,
+    method -> Text,
+    success -> Bool,
+    ip -> Nullable<Text>,
+    user_agent -> Nullable<Text>,
+    browser -> Nullable<Text>,
+    os -> Nullable<Text>,
+}
+}
+
+diesel::table! {
+user_totp (username) {
+    username -> Text,
+    secret -> Text,
+    enabled -> Bool,
+    created_at -> Timestamptz,
+    confirmed_at -> Nullable<Timestamptz>,
+}
+}
+
+diesel::table! {
+totp_recovery_codes (id) {
+    id -> Uuid,
+    username -> Text,
+    code_hash -> Text,
+    used_at -> Nullable<Timestamptz>,
+}
+}
+
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = local_users, check_for_backend(diesel::pg::Pg))]
+struct LocalUserRow {
+    id: Uuid,
+    username: String,
+    name: String,
+    email: Option<String>,
+    role: String,
+    password_hash: Option<String>,
+    active: bool,
+    created_at: chrono::DateTime<chrono::Utc>,
+    created_by: String,
+    source: String,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = local_users)]
+struct LocalUserInsert {
+    id: Uuid,
+    username: String,
+    name: String,
+    email: Option<String>,
+    role: String,
+    password_hash: Option<String>,
+    created_by: String,
+    source: String,
+}
+
+impl From<LocalUserRow> for LocalUser {
+    fn from(r: LocalUserRow) -> Self {
+        LocalUser {
+            id: r.id,
+            username: r.username,
+            name: r.name,
+            email: r.email,
+            role: r.role,
+            active: r.active,
+            created_at: r.created_at,
+            created_by: r.created_by,
+            source: r.source,
+        }
+    }
+}
+
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = registration_tokens, check_for_backend(diesel::pg::Pg))]
+struct RegTokenRow {
+    id: Uuid,
+    token: String,
+    role: String,
+    note: Option<String>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    used_at: Option<chrono::DateTime<chrono::Utc>>,
+    used_by: Option<String>,
+    created_by: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = registration_tokens)]
+struct RegTokenInsert {
+    id: Uuid,
+    token: String,
+    role: String,
+    note: Option<String>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    created_by: String,
+}
+
+impl From<RegTokenRow> for RegistrationToken {
+    fn from(r: RegTokenRow) -> Self {
+        RegistrationToken {
+            id: r.id,
+            token: r.token,
+            role: r.role,
+            note: r.note,
+            expires_at: r.expires_at,
+            used_at: r.used_at,
+            used_by: r.used_by,
+            created_by: r.created_by,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = oidc_role_grants, check_for_backend(diesel::pg::Pg))]
+struct OidcGrantRow {
+    id: Uuid,
+    username: String,
+    role: String,
+    note: Option<String>,
+    applied_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_by: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = oidc_role_grants)]
+struct OidcGrantInsert {
+    id: Uuid,
+    username: String,
+    role: String,
+    note: Option<String>,
+    created_by: String,
+}
+
+impl From<OidcGrantRow> for OidcRoleGrant {
+    fn from(r: OidcGrantRow) -> Self {
+        OidcRoleGrant {
+            id: r.id,
+            username: r.username,
+            role: r.role,
+            note: r.note,
+            applied_at: r.applied_at,
+            created_by: r.created_by,
+            created_at: r.created_at,
+        }
+    }
+}
+
+/// Строка журнала входов. `created_at` опущен — заполняется БД (DEFAULT now())
+/// и используется только для сортировки; наружу отдаётся `occurred_at`.
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = user_login_events, check_for_backend(diesel::pg::Pg))]
+struct LoginEventRow {
+    id: Uuid,
+    username: String,
+    occurred_at: chrono::DateTime<chrono::Utc>,
+    method: String,
+    success: bool,
+    ip: Option<String>,
+    user_agent: Option<String>,
+    browser: Option<String>,
+    os: Option<String>,
+}
+
+impl LoginEventRow {
+    fn new(ev: LoginEventNew) -> Self {
+        LoginEventRow {
+            id: Uuid::new_v4(),
+            username: ev.username,
+            occurred_at: chrono::Utc::now(),
+            method: ev.method,
+            success: ev.success,
+            ip: ev.ip,
+            user_agent: ev.user_agent,
+            browser: ev.browser,
+            os: ev.os,
+        }
+    }
+}
+
+impl From<LoginEventRow> for LoginEvent {
+    fn from(r: LoginEventRow) -> Self {
+        LoginEvent {
+            id: r.id,
+            username: r.username,
+            occurred_at: r.occurred_at,
+            method: r.method,
+            success: r.success,
+            ip: r.ip,
+            user_agent: r.user_agent,
+            browser: r.browser,
+            os: r.os,
+        }
+    }
+}
+
+/// Учётные данные в Postgres.
+pub struct PgAuth {
+    pool: PgPool,
+}
+
+#[async_trait]
+impl UserRepo for PgAuth {
+    async fn list_local_users(&self) -> ApiResult<Vec<LocalUser>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<LocalUserRow> = local_users::table
+            .select(LocalUserRow::as_select())
+            .order(local_users::created_at.desc())
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows.into_iter().map(LocalUser::from).collect())
+    }
+
+    async fn find_local_user_auth(&self, login: &str) -> ApiResult<Option<LocalUserAuth>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let to_auth = |row: Option<LocalUserRow>| {
+            row.and_then(|r| {
+                r.password_hash.map(|h| LocalUserAuth {
+                    username: r.username,
+                    name: r.name,
+                    role: r.role,
+                    password_hash: h,
+                    active: r.active,
+                })
+            })
+        };
+        // Только локальные (с паролем) — ЕЛК-пользователи по паролю не входят.
+        // 1) Точное совпадение по логину.
+        let by_name: Option<LocalUserRow> = local_users::table
+            .filter(local_users::username.eq(login))
+            .filter(local_users::source.eq("local"))
+            .select(LocalUserRow::as_select())
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        if by_name.is_some() {
+            return Ok(to_auth(by_name));
+        }
+        // 2) Вход по почте (без учёта регистра; почта хранится в нижнем регистре).
+        let login_lc = login.trim().to_lowercase();
+        if login_lc.is_empty() {
+            return Ok(None);
+        }
+        let by_email: Option<LocalUserRow> = local_users::table
+            .filter(local_users::email.eq(login_lc))
+            .filter(local_users::source.eq("local"))
+            .select(LocalUserRow::as_select())
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(to_auth(by_email))
+    }
+
+    async fn local_user_email(&self, username: &str) -> ApiResult<Option<String>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let email: Option<Option<String>> = local_users::table
+            .filter(local_users::username.eq(username))
+            .select(local_users::email)
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(email.flatten())
+    }
+
+    async fn create_local_user(&self, u: LocalUserNew) -> ApiResult<LocalUser> {
+        let row = LocalUserInsert {
+            id: Uuid::new_v4(),
+            username: u.username,
+            name: u.name,
+            email: u.email,
+            role: u.role,
+            password_hash: Some(u.password_hash),
+            created_by: u.created_by,
+            source: "local".into(),
+        };
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let created: LocalUserRow = diesel::insert_into(local_users::table)
+            .values(&row)
+            .returning(LocalUserRow::as_select())
+            .get_result(&mut *conn)
+            .await
+            .map_err(|e| match e {
+                diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
+                    _,
+                ) => AppError::Conflict("Пользователь с таким логином уже существует".into()),
+                other => internal(other),
+            })?;
+        Ok(LocalUser::from(created))
+    }
+
+    async fn upsert_oidc_user(
+        &self,
+        username: &str,
+        name: &str,
+        email: Option<&str>,
+    ) -> ApiResult<LocalUser> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        // Есть ли уже запись (любого источника) с таким логином?
+        let existing: Option<LocalUserRow> = local_users::table
+            .filter(local_users::username.eq(username))
+            .select(LocalUserRow::as_select())
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        let row: LocalUserRow = if existing.is_some() {
+            // Обновляем имя/почту, роль и source не трогаем (роль задаёт админ).
+            diesel::update(local_users::table.filter(local_users::username.eq(username)))
+                .set((
+                    local_users::name.eq(name.to_string()),
+                    local_users::email.eq(email.map(str::to_string)),
+                ))
+                .returning(LocalUserRow::as_select())
+                .get_result(&mut *conn)
+                .await
+                .map_err(internal)?
+        } else {
+            // Новый пользователь из ЕЛК: если админ заранее задал предназначенную
+            // роль для этого логина (ещё не применённую) — берём её и одноразово
+            // гасим правило; иначе роль по умолчанию «Читатель».
+            let granted: Option<String> = diesel::update(
+                oidc_role_grants::table
+                    .filter(oidc_role_grants::username.eq(username))
+                    .filter(oidc_role_grants::applied_at.is_null()),
+            )
+            .set(oidc_role_grants::applied_at.eq(diesel::dsl::now))
+            .returning(oidc_role_grants::role)
+            .get_result(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+            let role = granted.unwrap_or_else(|| {
+                airegistry_kernel::domain::access::Role::new(
+                    airegistry_kernel::authz::default_role(),
+                )
+                .key()
+                .to_string()
+            });
+            let ins = LocalUserInsert {
+                id: Uuid::new_v4(),
+                username: username.to_string(),
+                name: name.to_string(),
+                email: email.map(str::to_string),
+                role,
+                password_hash: None,
+                created_by: "oidc".into(),
+                source: "oidc".into(),
+            };
+            diesel::insert_into(local_users::table)
+                .values(&ins)
+                .returning(LocalUserRow::as_select())
+                .get_result(&mut *conn)
+                .await
+                .map_err(internal)?
+        };
+        Ok(LocalUser::from(row))
+    }
+
+    async fn update_local_user(
+        &self,
+        id: Uuid,
+        username: String,
+        name: String,
+        email: Option<String>,
+        role: String,
+        active: bool,
+    ) -> ApiResult<Option<LocalUser>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let row: Option<LocalUserRow> = diesel::update(local_users::table.find(id))
+            .set((
+                local_users::username.eq(username),
+                local_users::name.eq(name),
+                local_users::email.eq(email),
+                local_users::role.eq(role),
+                local_users::active.eq(active),
+            ))
+            .returning(LocalUserRow::as_select())
+            .get_result(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(row.map(LocalUser::from))
+    }
+
+    async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(local_users::table.find(id))
+            .set(local_users::password_hash.eq(password_hash))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+
+    async fn delete_local_user(&self, id: Uuid) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::delete(local_users::table.find(id))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+}
+
+#[async_trait]
+impl LoginEventRepo for PgAuth {
+    async fn log_login_event(&self, ev: LoginEventNew) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::insert_into(user_login_events::table)
+            .values(LoginEventRow::new(ev))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn list_login_events(&self, username: &str, limit: i64) -> ApiResult<Vec<LoginEvent>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<LoginEventRow> = user_login_events::table
+            .filter(user_login_events::username.eq(username))
+            .order(user_login_events::occurred_at.desc())
+            .limit(limit)
+            .select(LoginEventRow::as_select())
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows.into_iter().map(LoginEvent::from).collect())
+    }
+
+    async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let since = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        let n: i64 = user_login_events::table
+            .filter(user_login_events::username.eq(username))
+            .filter(user_login_events::success.eq(false))
+            .filter(user_login_events::occurred_at.gt(since))
+            .count()
+            .get_result(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n)
+    }
+}
+
+#[async_trait]
+impl TotpRepo for PgAuth {
+    async fn get_user_totp(&self, username: &str) -> ApiResult<Option<UserTotp>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let row: Option<(String, String, bool)> = user_totp::table
+            .find(username)
+            .select((user_totp::username, user_totp::secret, user_totp::enabled))
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(row.map(|(username, secret, enabled)| UserTotp {
+            username,
+            secret,
+            enabled,
+        }))
+    }
+
+    async fn set_user_totp(&self, username: &str, secret: &str, enabled: bool) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let confirmed = enabled.then(chrono::Utc::now);
+        diesel::insert_into(user_totp::table)
+            .values((
+                user_totp::username.eq(username),
+                user_totp::secret.eq(secret),
+                user_totp::enabled.eq(enabled),
+                user_totp::confirmed_at.eq(confirmed),
+            ))
+            .on_conflict(user_totp::username)
+            .do_update()
+            .set((
+                user_totp::secret.eq(secret),
+                user_totp::enabled.eq(enabled),
+                user_totp::confirmed_at.eq(confirmed),
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn delete_user_totp(&self, username: &str) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::delete(
+            totp_recovery_codes::table.filter(totp_recovery_codes::username.eq(username)),
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+        diesel::delete(user_totp::table.find(username))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn set_recovery_codes(&self, username: &str, hashes: Vec<String>) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::delete(
+            totp_recovery_codes::table.filter(totp_recovery_codes::username.eq(username)),
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+        let rows: Vec<_> = hashes
+            .into_iter()
+            .map(|h| {
+                (
+                    totp_recovery_codes::id.eq(Uuid::new_v4()),
+                    totp_recovery_codes::username.eq(username.to_string()),
+                    totp_recovery_codes::code_hash.eq(h),
+                )
+            })
+            .collect();
+        if !rows.is_empty() {
+            diesel::insert_into(totp_recovery_codes::table)
+                .values(&rows)
+                .execute(&mut *conn)
+                .await
+                .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    async fn consume_recovery_code(&self, username: &str, code_hash: &str) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(
+            totp_recovery_codes::table
+                .filter(totp_recovery_codes::username.eq(username))
+                .filter(totp_recovery_codes::code_hash.eq(code_hash))
+                .filter(totp_recovery_codes::used_at.is_null()),
+        )
+        .set(totp_recovery_codes::used_at.eq(chrono::Utc::now()))
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+        Ok(n > 0)
+    }
+
+    async fn count_recovery_codes(&self, username: &str) -> ApiResult<i64> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n: i64 = totp_recovery_codes::table
+            .filter(totp_recovery_codes::username.eq(username))
+            .filter(totp_recovery_codes::used_at.is_null())
+            .count()
+            .get_result(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n)
+    }
+}
+
+#[async_trait]
+impl RegistrationRepo for PgAuth {
+    async fn create_registration_token(
+        &self,
+        t: RegistrationTokenNew,
+    ) -> ApiResult<RegistrationToken> {
+        let row = RegTokenInsert {
+            id: Uuid::new_v4(),
+            token: t.token,
+            role: t.role,
+            note: t.note,
+            expires_at: t.expires_at,
+            created_by: t.created_by,
+        };
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let created: RegTokenRow = diesel::insert_into(registration_tokens::table)
+            .values(&row)
+            .returning(RegTokenRow::as_select())
+            .get_result(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(RegistrationToken::from(created))
+    }
+
+    async fn list_registration_tokens(&self) -> ApiResult<Vec<RegistrationToken>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<RegTokenRow> = registration_tokens::table
+            .select(RegTokenRow::as_select())
+            .order(registration_tokens::created_at.desc())
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows.into_iter().map(RegistrationToken::from).collect())
+    }
+
+    async fn find_registration_token(&self, token: &str) -> ApiResult<Option<RegistrationToken>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let row: Option<RegTokenRow> = registration_tokens::table
+            .filter(registration_tokens::token.eq(token))
+            .select(RegTokenRow::as_select())
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(row.map(RegistrationToken::from))
+    }
+
+    async fn reserve_registration_token(
+        &self,
+        token: &str,
+        used_by: &str,
+    ) -> ApiResult<Option<String>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        // Атомарно: помечаем использованным только если ещё не использован и не истёк.
+        let role: Option<String> = diesel::update(
+            registration_tokens::table
+                .filter(registration_tokens::token.eq(token))
+                .filter(registration_tokens::used_at.is_null())
+                .filter(registration_tokens::expires_at.gt(diesel::dsl::now)),
+        )
+        .set((
+            registration_tokens::used_at.eq(diesel::dsl::now),
+            registration_tokens::used_by.eq(used_by),
+        ))
+        .returning(registration_tokens::role)
+        .get_result(&mut *conn)
+        .await
+        .optional()
+        .map_err(internal)?;
+        Ok(role)
+    }
+
+    async fn release_registration_token(&self, token: &str) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::update(registration_tokens::table.filter(registration_tokens::token.eq(token)))
+            .set((
+                registration_tokens::used_at.eq::<Option<chrono::DateTime<chrono::Utc>>>(None),
+                registration_tokens::used_by.eq::<Option<String>>(None),
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn delete_registration_token(&self, id: Uuid) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::delete(registration_tokens::table.find(id))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+}
+
+#[async_trait]
+impl OidcGrantRepo for PgAuth {
+    async fn create_oidc_role_grant(&self, g: OidcRoleGrantNew) -> ApiResult<OidcRoleGrant> {
+        let row = OidcGrantInsert {
+            id: Uuid::new_v4(),
+            username: g.username,
+            role: g.role,
+            note: g.note,
+            created_by: g.created_by,
+        };
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let created: OidcGrantRow = diesel::insert_into(oidc_role_grants::table)
+            .values(&row)
+            .returning(OidcGrantRow::as_select())
+            .get_result(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(OidcRoleGrant::from(created))
+    }
+
+    async fn list_oidc_role_grants(&self) -> ApiResult<Vec<OidcRoleGrant>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<OidcGrantRow> = oidc_role_grants::table
+            .select(OidcGrantRow::as_select())
+            .order(oidc_role_grants::created_at.desc())
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows.into_iter().map(OidcRoleGrant::from).collect())
+    }
+
+    async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::delete(oidc_role_grants::table.find(id))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+}
+
+/// Учётные данные в памяти (демо и тесты).
+#[derive(Default)]
+pub struct MemAuth {
+    /// Локальные пользователи: (запись, хэш пароля).
+    local_users: RwLock<Vec<(LocalUser, String)>>,
+    reg_tokens: RwLock<Vec<RegistrationToken>>,
+    oidc_grants: RwLock<Vec<OidcRoleGrant>>,
+    login_events: RwLock<Vec<LoginEvent>>,
+    totp: RwLock<Vec<UserTotp>>,
+    /// Резервные коды: (логин, sha256-хэш, погашен?).
+    recovery: RwLock<Vec<(String, String, bool)>>,
+}
+
+#[async_trait]
+impl UserRepo for MemAuth {
+    async fn list_local_users(&self) -> ApiResult<Vec<LocalUser>> {
+        let mut v: Vec<LocalUser> = self
+            .local_users
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        v.sort_by_key(|u| std::cmp::Reverse(u.created_at));
+        Ok(v)
+    }
+
+    async fn find_local_user_auth(&self, login: &str) -> ApiResult<Option<LocalUserAuth>> {
+        let g = self.local_users.read().unwrap();
+        let login_lc = login.trim().to_lowercase();
+        // ЕЛК-пользователи (source=oidc, без пароля) по паролю не входят.
+        // Сначала точный логин, затем почта (без учёта регистра).
+        let found = g
+            .iter()
+            .find(|(u, hash)| u.username == login && u.source == "local" && !hash.is_empty())
+            .or_else(|| {
+                (!login_lc.is_empty())
+                    .then(|| {
+                        g.iter().find(|(u, hash)| {
+                            u.source == "local"
+                                && !hash.is_empty()
+                                && u.email.as_deref().map(str::to_lowercase).as_deref()
+                                    == Some(login_lc.as_str())
+                        })
+                    })
+                    .flatten()
+            });
+        Ok(found.map(|(u, hash)| LocalUserAuth {
+            username: u.username.clone(),
+            name: u.name.clone(),
+            role: u.role.clone(),
+            password_hash: hash.clone(),
+            active: u.active,
+        }))
+    }
+
+    async fn local_user_email(&self, username: &str) -> ApiResult<Option<String>> {
+        Ok(self
+            .local_users
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(u, _)| u.username == username)
+            .and_then(|(u, _)| u.email.clone()))
+    }
+
+    async fn create_local_user(&self, u: LocalUserNew) -> ApiResult<LocalUser> {
+        let mut g = self.local_users.write().unwrap();
+        if g.iter().any(|(e, _)| e.username == u.username) {
+            return Err(AppError::Conflict(
+                "Пользователь с таким логином уже существует".into(),
+            ));
+        }
+        let rec = LocalUser {
+            id: Uuid::new_v4(),
+            username: u.username,
+            name: u.name,
+            email: u.email,
+            role: u.role,
+            active: true,
+            created_at: chrono::Utc::now(),
+            created_by: u.created_by,
+            source: "local".into(),
+        };
+        g.push((rec.clone(), u.password_hash));
+        Ok(rec)
+    }
+
+    async fn upsert_oidc_user(
+        &self,
+        username: &str,
+        name: &str,
+        email: Option<&str>,
+    ) -> ApiResult<LocalUser> {
+        let mut g = self.local_users.write().unwrap();
+        if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.username == username) {
+            u.name = name.to_string();
+            u.email = email.map(str::to_string);
+            return Ok(u.clone());
+        }
+        // Новый пользователь из ЕЛК: применяем предназначенную роль (если задана
+        // и ещё не применена) и одноразово её гасим; иначе роль по умолчанию.
+        let role = {
+            let now = chrono::Utc::now();
+            let mut grants = self.oidc_grants.write().unwrap();
+            match grants
+                .iter_mut()
+                .find(|gr| gr.username == username && gr.applied_at.is_none())
+            {
+                Some(gr) => {
+                    gr.applied_at = Some(now);
+                    gr.role.clone()
+                }
+                None => airegistry_kernel::domain::access::Role::new(
+                    airegistry_kernel::authz::default_role(),
+                )
+                .key()
+                .to_string(),
+            }
+        };
+        let rec = LocalUser {
+            id: Uuid::new_v4(),
+            username: username.to_string(),
+            name: name.to_string(),
+            email: email.map(str::to_string),
+            role,
+            active: true,
+            created_at: chrono::Utc::now(),
+            created_by: "oidc".into(),
+            source: "oidc".into(),
+        };
+        g.push((rec.clone(), String::new()));
+        Ok(rec)
+    }
+
+    async fn update_local_user(
+        &self,
+        id: Uuid,
+        username: String,
+        name: String,
+        email: Option<String>,
+        role: String,
+        active: bool,
+    ) -> ApiResult<Option<LocalUser>> {
+        let mut g = self.local_users.write().unwrap();
+        if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
+            u.username = username;
+            u.name = name;
+            u.email = email;
+            u.role = role;
+            u.active = active;
+            return Ok(Some(u.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool> {
+        let mut g = self.local_users.write().unwrap();
+        if let Some((_, hash)) = g.iter_mut().find(|(u, _)| u.id == id) {
+            *hash = password_hash;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn delete_local_user(&self, id: Uuid) -> ApiResult<bool> {
+        let mut g = self.local_users.write().unwrap();
+        let before = g.len();
+        g.retain(|(u, _)| u.id != id);
+        Ok(g.len() != before)
+    }
+}
+
+#[async_trait]
+impl LoginEventRepo for MemAuth {
+    async fn log_login_event(&self, ev: LoginEventNew) -> ApiResult<()> {
+        self.login_events.write().unwrap().push(LoginEvent {
+            id: Uuid::new_v4(),
+            username: ev.username,
+            occurred_at: chrono::Utc::now(),
+            method: ev.method,
+            success: ev.success,
+            ip: ev.ip,
+            user_agent: ev.user_agent,
+            browser: ev.browser,
+            os: ev.os,
+        });
+        Ok(())
+    }
+
+    async fn list_login_events(&self, username: &str, limit: i64) -> ApiResult<Vec<LoginEvent>> {
+        let mut v: Vec<LoginEvent> = self
+            .login_events
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|e| e.username == username)
+            .cloned()
+            .collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.occurred_at));
+        v.truncate(limit.max(0) as usize);
+        Ok(v)
+    }
+
+    async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
+        let since = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        let n = self
+            .login_events
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|e| e.username == username && !e.success && e.occurred_at > since)
+            .count();
+        Ok(n as i64)
+    }
+}
+
+#[async_trait]
+impl TotpRepo for MemAuth {
+    async fn get_user_totp(&self, username: &str) -> ApiResult<Option<UserTotp>> {
+        Ok(self
+            .totp
+            .read()
+            .unwrap()
+            .iter()
+            .find(|t| t.username == username)
+            .cloned())
+    }
+
+    async fn set_user_totp(&self, username: &str, secret: &str, enabled: bool) -> ApiResult<()> {
+        let mut g = self.totp.write().unwrap();
+        match g.iter_mut().find(|t| t.username == username) {
+            Some(t) => {
+                t.secret = secret.to_string();
+                t.enabled = enabled;
+            }
+            None => g.push(UserTotp {
+                username: username.to_string(),
+                secret: secret.to_string(),
+                enabled,
+            }),
+        }
+        Ok(())
+    }
+
+    async fn delete_user_totp(&self, username: &str) -> ApiResult<()> {
+        self.totp
+            .write()
+            .unwrap()
+            .retain(|t| t.username != username);
+        self.recovery
+            .write()
+            .unwrap()
+            .retain(|(u, _, _)| u != username);
+        Ok(())
+    }
+
+    async fn set_recovery_codes(&self, username: &str, hashes: Vec<String>) -> ApiResult<()> {
+        let mut g = self.recovery.write().unwrap();
+        g.retain(|(u, _, _)| u != username);
+        g.extend(hashes.into_iter().map(|h| (username.to_string(), h, false)));
+        Ok(())
+    }
+
+    async fn consume_recovery_code(&self, username: &str, code_hash: &str) -> ApiResult<bool> {
+        let mut g = self.recovery.write().unwrap();
+        if let Some(entry) = g
+            .iter_mut()
+            .find(|(u, h, used)| u == username && h == code_hash && !used)
+        {
+            entry.2 = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn count_recovery_codes(&self, username: &str) -> ApiResult<i64> {
+        Ok(self
+            .recovery
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(u, _, used)| u == username && !used)
+            .count() as i64)
+    }
+}
+
+#[async_trait]
+impl RegistrationRepo for MemAuth {
+    async fn create_registration_token(
+        &self,
+        t: RegistrationTokenNew,
+    ) -> ApiResult<RegistrationToken> {
+        let rec = RegistrationToken {
+            id: Uuid::new_v4(),
+            token: t.token,
+            role: t.role,
+            note: t.note,
+            expires_at: t.expires_at,
+            used_at: None,
+            used_by: None,
+            created_by: t.created_by,
+            created_at: chrono::Utc::now(),
+        };
+        self.reg_tokens.write().unwrap().push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn list_registration_tokens(&self) -> ApiResult<Vec<RegistrationToken>> {
+        let mut v: Vec<RegistrationToken> = self.reg_tokens.read().unwrap().clone();
+        v.sort_by_key(|t| std::cmp::Reverse(t.created_at));
+        Ok(v)
+    }
+
+    async fn find_registration_token(&self, token: &str) -> ApiResult<Option<RegistrationToken>> {
+        Ok(self
+            .reg_tokens
+            .read()
+            .unwrap()
+            .iter()
+            .find(|t| t.token == token)
+            .cloned())
+    }
+
+    async fn reserve_registration_token(
+        &self,
+        token: &str,
+        used_by: &str,
+    ) -> ApiResult<Option<String>> {
+        let now = chrono::Utc::now();
+        let mut g = self.reg_tokens.write().unwrap();
+        if let Some(t) = g
+            .iter_mut()
+            .find(|t| t.token == token && t.used_at.is_none() && t.expires_at > now)
+        {
+            t.used_at = Some(now);
+            t.used_by = Some(used_by.to_string());
+            return Ok(Some(t.role.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn release_registration_token(&self, token: &str) -> ApiResult<()> {
+        let mut g = self.reg_tokens.write().unwrap();
+        if let Some(t) = g.iter_mut().find(|t| t.token == token) {
+            t.used_at = None;
+            t.used_by = None;
+        }
+        Ok(())
+    }
+
+    async fn delete_registration_token(&self, id: Uuid) -> ApiResult<bool> {
+        let mut g = self.reg_tokens.write().unwrap();
+        let before = g.len();
+        g.retain(|t| t.id != id);
+        Ok(g.len() != before)
+    }
+}
+
+#[async_trait]
+impl OidcGrantRepo for MemAuth {
+    async fn create_oidc_role_grant(&self, g: OidcRoleGrantNew) -> ApiResult<OidcRoleGrant> {
+        let rec = OidcRoleGrant {
+            id: Uuid::new_v4(),
+            username: g.username,
+            role: g.role,
+            note: g.note,
+            applied_at: None,
+            created_by: g.created_by,
+            created_at: chrono::Utc::now(),
+        };
+        self.oidc_grants.write().unwrap().push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn list_oidc_role_grants(&self) -> ApiResult<Vec<OidcRoleGrant>> {
+        let mut v: Vec<OidcRoleGrant> = self.oidc_grants.read().unwrap().clone();
+        v.sort_by_key(|g| std::cmp::Reverse(g.created_at));
+        Ok(v)
+    }
+
+    async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool> {
+        let mut g = self.oidc_grants.write().unwrap();
+        let before = g.len();
+        g.retain(|x| x.id != id);
+        Ok(g.len() != before)
+    }
+}
+
+/// Демо-набор локальных пользователей для наполнения админ-панели «Пользователи»
+/// в демо-режиме (без него список пуст). Разные роли и оба источника (local/ЕЛК),
+/// один заблокированный — чтобы фильтры списка были осмысленны. Пароль пустой:
+/// вход этих учёток не предусмотрен (демо-вход идёт через встроенные аккаунты в
+/// `api::auth`), а `find_local_user_auth` пропускает записи с пустым хэшем.
+///
+/// `rustfmt::skip`: строки с кириллицей разные версии rustfmt считают по-разному
+/// (ширина юникода) и переносят в противоположные стороны — фиксируем вручную.
+#[rustfmt::skip]
+fn demo_local_users() -> Vec<(LocalUser, String)> {
+    let now = chrono::Utc::now();
+    // Почта выводится из логина ({username}@hse.ru) — так строки ниже короткие и
+    // rustfmt держит их в одну строку независимо от версии.
+    let mk = |username: &str, name: &str, role: &str, source: &str, active: bool, days_ago: i64| {
+        (
+            LocalUser {
+                id: Uuid::new_v4(),
+                username: username.into(),
+                name: name.into(),
+                email: Some(format!("{username}@hse.ru")),
+                role: role.into(),
+                active,
+                created_at: now - chrono::Duration::days(days_ago),
+                created_by: "seed".into(),
+                source: source.into(),
+            },
+            String::new(),
+        )
+    };
+    vec![
+        mk("admin", "Администратор", "admin", "local", true, 120),
+        mk("m.koroleva", "М. В. Королёва", "moderator", "local", true, 90),
+        mk("d.orlov", "Д. П. Орлов", "author", "local", true, 80),
+        mk("i.lebedev", "И. С. Лебедев", "author", "oidc", true, 60),
+        mk("p.vasilev", "П. Р. Васильев", "author", "oidc", true, 45),
+        mk("e.sokolova", "Е. А. Соколова", "reader", "oidc", true, 30),
+        mk("n.zaitsev", "Н. К. Зайцев", "reader", "local", false, 15),
+    ]
+}
+
+/// Зарегистрировать порты входа под выбранное хранилище.
+///
+/// Пять портов закрывает один объект: у них общая область согласованности —
+/// учётка, её второй фактор, её журнал входов и её роль из ЕЛК.
+pub fn provide(storage: &Storage, platform: &mut airegistry_kernel::platform::Platform) {
+    use crate::store::{
+        LOGIN_EVENT_REPO, OIDC_GRANT_REPO, REGISTRATION_REPO, TOTP_REPO, USER_REPO,
+    };
+    match storage {
+        Storage::Postgres(pool) => {
+            let s = Arc::new(PgAuth { pool: pool.clone() });
+            platform.provide::<dyn UserRepo>(USER_REPO, s.clone());
+            platform.provide::<dyn LoginEventRepo>(LOGIN_EVENT_REPO, s.clone());
+            platform.provide::<dyn TotpRepo>(TOTP_REPO, s.clone());
+            platform.provide::<dyn RegistrationRepo>(REGISTRATION_REPO, s.clone());
+            platform.provide::<dyn OidcGrantRepo>(OIDC_GRANT_REPO, s);
+        }
+        Storage::Memory { seed_demo } => {
+            let s = Arc::new(MemAuth::default());
+            // Демо-учётки — знание плагина входа: кнопки «войти как…» на форме
+            // входа существуют ровно потому, что здесь есть эти пользователи.
+            if *seed_demo {
+                *s.local_users.write().unwrap() = demo_local_users();
+            }
+            platform.provide::<dyn UserRepo>(USER_REPO, s.clone());
+            platform.provide::<dyn LoginEventRepo>(LOGIN_EVENT_REPO, s.clone());
+            platform.provide::<dyn TotpRepo>(TOTP_REPO, s.clone());
+            platform.provide::<dyn RegistrationRepo>(REGISTRATION_REPO, s.clone());
+            platform.provide::<dyn OidcGrantRepo>(OIDC_GRANT_REPO, s);
+        }
+    }
+}
