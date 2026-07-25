@@ -1,6 +1,7 @@
 //! Промежуточная локальная аутентификация (cookie + JWT).
 //! Базовые аккаунты захардкожены (демо). Шов под будущий Keycloak:
 //! на выходе — `AuthUser`, источник личности заменяется без правок хендлеров.
+use crate::AuthCtx;
 use std::sync::OnceLock;
 
 use axum::Json;
@@ -12,10 +13,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::dto::{ForgotPasswordRequest, RegisterInfo, RegisterRequest};
+use crate::store::{LocalUserNew, LoginEventNew};
 use crate::user_admin::{check_password, norm_username};
-use airegistry_kernel::AppState;
 use airegistry_kernel::domain::access::Role;
-use airegistry_kernel::domain::models::{LocalUserNew, LoginEventNew};
 use airegistry_kernel::error::{ApiResult, AppError};
 use airegistry_kernel::session::CurrentUser;
 use sha2::{Digest, Sha256};
@@ -63,12 +63,16 @@ fn demo_accounts() -> Vec<Account> {
         password_hash: h("demo"),
     };
     vec![
-        a("e.sokolova", "Е. М. Соколова", Role::Author),
-        a("d.orlov", "Д. П. Орлов", Role::Author),
-        a("p.vasilev", "П. Р. Васильев", Role::Author),
-        a("m.koroleva", "М. В. Королёва", Role::Moderator),
-        a("admin", "Администратор", Role::Admin),
-        a("reader", "Читатель", Role::Reader),
+        a("e.sokolova", "Е. М. Соколова", Role::new("author")),
+        a("d.orlov", "Д. П. Орлов", Role::new("author")),
+        a("p.vasilev", "П. Р. Васильев", Role::new("author")),
+        a("m.koroleva", "М. В. Королёва", Role::new("moderator")),
+        a("admin", "Администратор", Role::new("admin")),
+        a(
+            "reader",
+            "Читатель",
+            Role::new(airegistry_kernel::authz::default_role()),
+        ),
     ]
 }
 
@@ -97,7 +101,7 @@ pub fn init(
         accounts.push(Account {
             email: format!("{username}@local"),
             name: "Администратор".into(),
-            role: Role::Admin,
+            role: Role::new("admin"),
             password_hash: password_auth::generate_hash(&password),
             username,
         });
@@ -110,7 +114,7 @@ pub fn init(
     });
 }
 
-fn state() -> &'static AuthState {
+fn auth_state() -> &'static AuthState {
     AUTH.get().expect("auth не инициализирован")
 }
 
@@ -205,7 +209,7 @@ fn info(user_sub: &str, name: &str, role: Role) -> UserInfo {
 /// Справочник учёток в минимальном виде ядра (логин + имя) — регистрируется в
 /// `app::build_app` как источник `kernel::directory` для плагинов каталога.
 pub fn directory_entries() -> Vec<airegistry_kernel::directory::DirectoryEntry> {
-    state()
+    auth_state()
         .accounts
         .iter()
         .map(|a| airegistry_kernel::directory::DirectoryEntry {
@@ -216,17 +220,17 @@ pub fn directory_entries() -> Vec<airegistry_kernel::directory::DirectoryEntry> 
 }
 
 pub fn directory() -> Vec<UserInfo> {
-    state()
+    auth_state()
         .accounts
         .iter()
-        .map(|a| info(&a.username, &a.name, a.role))
+        .map(|a| info(&a.username, &a.name, a.role.clone()))
         .collect()
 }
 
 /// Email пользователя по логину (для email-канала уведомлений). Шов под Keycloak:
 /// позже адреса берутся из профиля/директории, не из захардкоженных аккаунтов.
 pub fn email_of(username: &str) -> Option<String> {
-    state()
+    auth_state()
         .accounts
         .iter()
         .find(|a| a.username == username)
@@ -278,7 +282,7 @@ const LOGIN_WINDOW_MIN: i64 = 15;
     responses((status = 200, body = LoginResponse), (status = 401))
 )]
 pub async fn login(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     jar: CookieJar,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
@@ -291,13 +295,15 @@ pub async fn login(
     let ident = req.username.trim().to_string();
 
     // Антиперебор: слишком много неудач за окно — блокируем (не проверяя пароль).
-    if repo
+    if cx
+        .logins
         .recent_failed_logins(&ident, LOGIN_WINDOW_MIN)
         .await
         .unwrap_or(0)
         >= LOGIN_MAX_FAILS
     {
-        let _ = repo
+        let _ = cx
+            .logins
             .log_login_event(LoginEventNew {
                 username: ident.clone(),
                 method: "local".into(),
@@ -314,29 +320,26 @@ pub async fn login(
     }
 
     // Проверка личности: сперва встроенные аккаунты (демо / bootstrap-админ), затем БД.
-    let authed: Option<(String, String, Role)> = if let Some(acc) = state()
+    let authed: Option<(String, String, Role)> = if let Some(acc) = auth_state()
         .accounts
         .iter()
         .find(|a| a.username == ident)
         .filter(|a| password_auth::verify_password(&req.password, &a.password_hash).is_ok())
     {
-        Some((acc.username.clone(), acc.name.clone(), acc.role))
-    } else if let Some(u) = repo.find_local_user_auth(&ident).await?
+        Some((acc.username.clone(), acc.name.clone(), acc.role.clone()))
+    } else if let Some(u) = cx.users.find_local_user_auth(&ident).await?
         && u.active
         && password_auth::verify_password(&req.password, &u.password_hash).is_ok()
     {
-        Some((
-            u.username,
-            u.name,
-            Role::parse(&u.role).unwrap_or(Role::Reader),
-        ))
+        Some((u.username, u.name, Role::new(u.role.clone())))
     } else {
         None
     };
 
     let Some((username, name, role)) = authed else {
         // Неудача — журналируем под введённым идентификатором.
-        let _ = repo
+        let _ = cx
+            .logins
             .log_login_event(LoginEventNew {
                 username: ident,
                 method: "local".into(),
@@ -352,7 +355,7 @@ pub async fn login(
 
     // Второй фактор включён — вход НЕ завершаем: ставим короткоживущую pre2fa-cookie,
     // фронт запрашивает код и дергает /auth/login/totp. Успех журналируем на шаге 2.
-    if let Ok(Some(t)) = repo.get_user_totp(&username).await
+    if let Ok(Some(t)) = cx.totp_repo.get_user_totp(&username).await
         && t.enabled
     {
         return Ok((
@@ -365,7 +368,8 @@ pub async fn login(
     }
 
     // Обычный вход (2FA нет) — журналируем успех и ставим сессию.
-    let _ = repo
+    let _ = cx
+        .logins
         .log_login_event(LoginEventNew {
             username: username.clone(),
             method: "local".into(),
@@ -376,7 +380,7 @@ pub async fn login(
             os,
         })
         .await;
-    let cookie = session_cookie(&username, &name, role);
+    let cookie = session_cookie(&username, &name, role.clone());
     Ok((
         jar.add(cookie),
         Json(LoginResponse {
@@ -444,12 +448,16 @@ fn hash_recovery(code: &str) -> String {
 }
 
 /// Разрешить (имя, роль) по логину: встроенные аккаунты, затем локальные из БД.
-async fn resolve_identity(repo: &AppState, username: &str) -> Option<(String, Role)> {
-    if let Some(acc) = state().accounts.iter().find(|a| a.username == username) {
-        return Some((acc.name.clone(), acc.role));
+async fn resolve_identity(cx: &AuthCtx, username: &str) -> Option<(String, Role)> {
+    if let Some(acc) = auth_state()
+        .accounts
+        .iter()
+        .find(|a| a.username == username)
+    {
+        return Some((acc.name.clone(), acc.role.clone()));
     }
-    match repo.find_local_user_auth(username).await {
-        Ok(Some(u)) if u.active => Some((u.name, Role::parse(&u.role).unwrap_or(Role::Reader))),
+    match cx.users.find_local_user_auth(username).await {
+        Ok(Some(u)) if u.active => Some((u.name, Role::new(u.role.clone()))),
         _ => None,
     }
 }
@@ -460,15 +468,15 @@ async fn resolve_identity(repo: &AppState, username: &str) -> Option<(String, Ro
     responses((status = 200, body = TotpStatusResponse), (status = 401))
 )]
 pub async fn totp_status(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<TotpStatusResponse>> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    let enabled = matches!(repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled);
+    let enabled = matches!(cx.totp_repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled);
     let recovery_remaining = if enabled {
-        repo.count_recovery_codes(&user.sub).await?
+        cx.totp_repo.count_recovery_codes(&user.sub).await?
     } else {
         0
     };
@@ -484,19 +492,21 @@ pub async fn totp_status(
     responses((status = 200, body = TotpSetupResponse), (status = 400), (status = 401))
 )]
 pub async fn totp_setup(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<TotpSetupResponse>> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    if matches!(repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled) {
+    if matches!(cx.totp_repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled) {
         return Err(AppError::BadRequest(
             "Двухфакторная уже включена — сначала отключите её".into(),
         ));
     }
     let secret = crate::totp::generate_secret_b32();
-    repo.set_user_totp(&user.sub, &secret, false).await?;
+    cx.totp_repo
+        .set_user_totp(&user.sub, &secret, false)
+        .await?;
     let (qr, url) = crate::totp::qr_and_url(&secret, &user.sub).map_err(AppError::Internal)?;
     Ok(Json(TotpSetupResponse { qr, url, secret }))
 }
@@ -508,24 +518,27 @@ pub async fn totp_setup(
     responses((status = 200, body = TotpEnableResponse), (status = 400), (status = 401))
 )]
 pub async fn totp_enable(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<Json<TotpEnableResponse>> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    let t = repo
+    let t = cx
+        .totp_repo
         .get_user_totp(&user.sub)
         .await?
         .ok_or_else(|| AppError::BadRequest("Сначала начните настройку 2FA".into()))?;
     if !crate::totp::verify(&t.secret, &req.code) {
         return Err(AppError::BadRequest("Неверный код".into()));
     }
-    repo.set_user_totp(&user.sub, &t.secret, true).await?;
+    cx.totp_repo
+        .set_user_totp(&user.sub, &t.secret, true)
+        .await?;
     let codes = gen_recovery_codes(10);
     let hashes = codes.iter().map(|c| hash_recovery(c)).collect();
-    repo.set_recovery_codes(&user.sub, hashes).await?;
+    cx.totp_repo.set_recovery_codes(&user.sub, hashes).await?;
     Ok(Json(TotpEnableResponse {
         recovery_codes: codes,
     }))
@@ -538,25 +551,27 @@ pub async fn totp_enable(
     responses((status = 204), (status = 400), (status = 401))
 )]
 pub async fn totp_disable(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<StatusCode> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    let t = repo
+    let t = cx
+        .totp_repo
         .get_user_totp(&user.sub)
         .await?
         .ok_or(AppError::NotFound)?;
     let ok = crate::totp::verify(&t.secret, &req.code)
-        || repo
+        || cx
+            .totp_repo
             .consume_recovery_code(&user.sub, &hash_recovery(&req.code))
             .await?;
     if !ok {
         return Err(AppError::BadRequest("Неверный код".into()));
     }
-    repo.delete_user_totp(&user.sub).await?;
+    cx.totp_repo.delete_user_totp(&user.sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -567,7 +582,7 @@ pub async fn totp_disable(
     responses((status = 200, body = LoginResponse), (status = 401))
 )]
 pub async fn login_totp(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     jar: CookieJar,
     headers: HeaderMap,
     Json(req): Json<TotpCodeRequest>,
@@ -576,17 +591,19 @@ pub async fn login_totp(
         return Err(AppError::Unauthorized);
     };
     let (ip, ua, browser, os) = client_meta(&headers);
-    let t = repo.get_user_totp(&username).await?;
+    let t = cx.totp_repo.get_user_totp(&username).await?;
     let ok = match &t {
         Some(t) if t.enabled => {
             crate::totp::verify(&t.secret, &req.code)
-                || repo
+                || cx
+                    .totp_repo
                     .consume_recovery_code(&username, &hash_recovery(&req.code))
                     .await?
         }
         _ => false,
     };
-    let _ = repo
+    let _ = cx
+        .logins
         .log_login_event(LoginEventNew {
             username: username.clone(),
             method: "local".into(),
@@ -600,12 +617,12 @@ pub async fn login_totp(
     if !ok {
         return Err(AppError::Unauthorized);
     }
-    let Some((name, role)) = resolve_identity(&repo, &username).await else {
+    let Some((name, role)) = resolve_identity(&cx, &username).await else {
         return Err(AppError::Unauthorized);
     };
     let jar = jar
         .remove(Cookie::build(PRE2FA_COOKIE).path("/").build())
-        .add(session_cookie(&username, &name, role));
+        .add(session_cookie(&username, &name, role.clone()));
     Ok((
         jar,
         Json(LoginResponse {
@@ -630,10 +647,11 @@ pub async fn logout(jar: CookieJar) -> CookieJar {
     responses((status = 200, body = RegisterInfo), (status = 400), (status = 404), (status = 409))
 )]
 pub async fn register_info(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     Path(token): Path<String>,
 ) -> ApiResult<Json<RegisterInfo>> {
-    let t = repo
+    let t = cx
+        .registration
         .find_registration_token(&token)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -657,7 +675,7 @@ pub async fn register_info(
     responses((status = 200, body = UserInfo), (status = 400), (status = 409))
 )]
 pub async fn register(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     jar: CookieJar,
     Path(token): Path<String>,
     Json(req): Json<RegisterRequest>,
@@ -675,14 +693,16 @@ pub async fn register(
         .filter(|s| !s.is_empty());
     check_password(&req.password)?;
     // Атомарно занимаем токен (одноразовость + срок). Роль берём из токена.
-    let role_key = repo
+    let role_key = cx
+        .registration
         .reserve_registration_token(&token, &username)
         .await?
         .ok_or_else(|| {
             AppError::BadRequest("Ссылка недействительна, уже использована или истекла".into())
         })?;
-    let role = Role::parse(&role_key).unwrap_or(Role::Reader);
-    let created = repo
+    let role = Role::new(role_key.clone());
+    let created = cx
+        .users
         .create_local_user(LocalUserNew {
             username: username.clone(),
             name: name.clone(),
@@ -694,12 +714,12 @@ pub async fn register(
         .await;
     match created {
         Ok(_) => {
-            let cookie = session_cookie(&username, &name, role);
+            let cookie = session_cookie(&username, &name, role.clone());
             Ok((jar.add(cookie), Json(info(&username, &name, role))))
         }
         Err(e) => {
             // Логин занят / иная ошибка — освобождаем токен, чтобы ссылка не «сгорела».
-            let _ = repo.release_registration_token(&token).await;
+            let _ = cx.registration.release_registration_token(&token).await;
             Err(e)
         }
     }
@@ -715,12 +735,12 @@ pub async fn register(
     responses((status = 200))
 )]
 pub async fn forgot_password(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     Json(req): Json<crate::dto::ForgotPasswordRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let email = req.email.trim().to_lowercase();
     if !email.is_empty() {
-        let users = repo.list_local_users().await.unwrap_or_default();
+        let users = cx.users.list_local_users().await.unwrap_or_default();
         let matched = users.iter().find(|u| {
             u.source == "local"
                 && u.email.as_deref().map(str::to_lowercase).as_deref() == Some(email.as_str())
@@ -728,13 +748,13 @@ pub async fn forgot_password(
         // Адресаты — все администраторы (локальные из БД + встроенные аккаунты).
         let mut admins: std::collections::BTreeSet<String> = users
             .iter()
-            .filter(|u| u.active && u.role == Role::Admin.key())
+            .filter(|u| u.active && u.role == "admin")
             .map(|u| u.username.clone())
             .collect();
         admins.extend(
             directory()
                 .into_iter()
-                .filter(|u| u.role == Role::Admin.key())
+                .filter(|u| u.role == "admin")
                 .map(|u| u.username),
         );
         let who = matched
@@ -742,10 +762,10 @@ pub async fn forgot_password(
             .unwrap_or_else(|| email.clone());
         let message = format!("Запрос на сброс пароля: {who}");
         let now = chrono::Utc::now().to_rfc3339();
-        let rows: Vec<airegistry_kernel::domain::models::Notification> = admins
+        let rows: Vec<airegistry_plugin_notifications::store::Notification> = admins
             .into_iter()
             .map(
-                |recipient| airegistry_kernel::domain::models::Notification {
+                |recipient| airegistry_plugin_notifications::store::Notification {
                     id: uuid::Uuid::new_v4(),
                     recipient,
                     code: "password_reset_request".into(),
@@ -757,7 +777,7 @@ pub async fn forgot_password(
             )
             .collect();
         if !rows.is_empty() {
-            let _ = repo.insert_notifications(rows).await;
+            let _ = cx.notifications.insert_notifications(rows).await;
         }
         tracing::info!(
             "password reset request for {email} (matched local user: {})",
@@ -776,7 +796,7 @@ pub async fn me(CurrentUser(user): CurrentUser) -> ApiResult<Json<UserInfo>> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    Ok(Json(info(&user.sub, &user.name, user.role)))
+    Ok(Json(info(&user.sub, &user.name, user.role.clone())))
 }
 
 /// Справочник учёток (для выбора при выдаче персонального доступа и т.п.).
@@ -786,14 +806,14 @@ pub async fn me(CurrentUser(user): CurrentUser) -> ApiResult<Json<UserInfo>> {
     responses((status = 200, body = [UserInfo]), (status = 401))
 )]
 pub async fn users(
-    State(repo): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<UserInfo>>> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
     let mut list = directory();
-    for u in repo.list_local_users().await? {
+    for u in cx.users.list_local_users().await? {
         if u.active && !list.iter().any(|x| x.username == u.username) {
             list.push(UserInfo {
                 username: u.username,

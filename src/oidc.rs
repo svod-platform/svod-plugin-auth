@@ -322,7 +322,7 @@ struct IdClaims {
     responses((status = 303, description = "Редирект в приложение (успех) или на /login?error"))
 )]
 pub async fn callback(
-    axum::extract::State(app): axum::extract::State<airegistry_kernel::AppState>,
+    axum::extract::State(cx): axum::extract::State<crate::AuthCtx>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
     Query(q): Query<CallbackQuery>,
@@ -374,7 +374,8 @@ pub async fn callback(
         .unwrap_or_else(|| claims.preferred_username.clone());
     // Роль берём ИЗ НАШЕЙ БД, а не из ролей чужого realm Keycloak: при первом входе
     // заводим пользователя как Reader, дальше роль назначает админ в «Пользователях».
-    let lu = match app
+    let lu = match cx
+        .users
         .upsert_oidc_user(&claims.preferred_username, &name, claims.email.as_deref())
         .await
     {
@@ -389,8 +390,9 @@ pub async fn callback(
     }
     // Журнал входа через ЕЛК (best-effort).
     let (ip, ua, browser, os) = crate::handlers::client_meta(&headers);
-    let _ = app
-        .log_login_event(airegistry_kernel::domain::models::LoginEventNew {
+    let _ = cx
+        .logins
+        .log_login_event(crate::store::LoginEventNew {
             username: claims.preferred_username.clone(),
             method: "oidc".into(),
             success: true,
@@ -400,7 +402,7 @@ pub async fn callback(
             os,
         })
         .await;
-    let role = Role::parse(&lu.role).unwrap_or(Role::Reader);
+    let role = Role::new(lu.role.clone());
     let session = crate::handlers::session_cookie(&claims.preferred_username, &name, role);
     // id_token сохраняем для корректного выхода (end-session id_token_hint).
     let id_cookie = Cookie::build((ID_COOKIE, token.id_token))

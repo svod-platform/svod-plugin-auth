@@ -8,6 +8,7 @@ fn now_str() -> String {
         .to_string()
 }
 
+use crate::AuthCtx;
 use axum::{
     Json,
     extract::{Path, State},
@@ -20,12 +21,11 @@ use crate::dto::{
     LoginEventView, OidcRoleGrantView, RegistrationTokenView, SetPasswordRequest,
     UpdateUserRequest,
 };
-use airegistry_kernel::AppState;
-use airegistry_kernel::domain::access::{AuthUser, Role};
-use airegistry_kernel::domain::models::{
+use crate::store::{
     LocalUser, LocalUserNew, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
     RegistrationTokenNew,
 };
+use airegistry_kernel::domain::access::AuthUser;
 use airegistry_kernel::error::{ApiResult, AppError};
 use airegistry_kernel::session::CurrentUser;
 
@@ -33,7 +33,7 @@ fn require_admin(user: &AuthUser) -> ApiResult<()> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    if user.role != Role::Admin {
+    if !user.role.can(airegistry_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     Ok(())
@@ -55,9 +55,16 @@ fn view(u: LocalUser) -> LocalUserView {
 
 /// Валидная назначаемая роль (не гость) → машинный ключ.
 pub fn valid_role(s: &str) -> ApiResult<String> {
-    match Role::parse(s) {
-        Some(r) if !r.is_guest() => Ok(r.key().to_string()),
-        _ => Err(AppError::BadRequest("Недопустимая роль".into())),
+    // Состав ролей объявляет проект — сверяем с ЕГО моделью, а не с перечислением.
+    // Регистр не важен (как и раньше при разборе перечисления).
+    let key = s.trim().to_lowercase();
+    let known = airegistry_kernel::authz::model()
+        .map(|m| m.roles.iter().any(|r| r.id == key))
+        .unwrap_or(false);
+    if known && key != airegistry_kernel::authz::anonymous() {
+        Ok(key)
+    } else {
+        Err(AppError::BadRequest("Недопустимая роль".into()))
     }
 }
 
@@ -92,11 +99,11 @@ pub fn norm_username(s: &str) -> ApiResult<String> {
     responses((status = 200, body = [LocalUserView]), (status = 401), (status = 403))
 )]
 pub async fn list_users(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<LocalUserView>>> {
     require_admin(&user)?;
-    let users = state.list_local_users().await?;
+    let users = cx.users.list_local_users().await?;
     Ok(Json(users.into_iter().map(view).collect()))
 }
 
@@ -107,7 +114,7 @@ pub async fn list_users(
     responses((status = 201, body = LocalUserView), (status = 400), (status = 401), (status = 403), (status = 409))
 )]
 pub async fn create_user(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, Json<LocalUserView>)> {
@@ -123,7 +130,8 @@ pub async fn create_user(
         .email
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty());
-    let created = state
+    let created = cx
+        .users
         .create_local_user(LocalUserNew {
             username,
             name,
@@ -145,7 +153,7 @@ pub async fn create_user(
     responses((status = 200, body = LocalUserView), (status = 400), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn update_user(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateUserRequest>,
@@ -156,14 +164,14 @@ pub async fn update_user(
         return Err(AppError::BadRequest("Имя обязательно".into()));
     }
     let role = valid_role(&req.role)?;
-    let users = state.list_local_users().await?;
+    let users = cx.users.list_local_users().await?;
     let target = users
         .iter()
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?
         .clone();
     // Защита от самоблокировки: нельзя снять с себя админа или деактивировать себя.
-    if target.username == user.sub && (!req.active || role != Role::Admin.key()) {
+    if target.username == user.sub && (!req.active || role != "admin") {
         return Err(AppError::BadRequest(
             "Нельзя снять роль администратора или деактивировать собственную учётную запись".into(),
         ));
@@ -180,9 +188,7 @@ pub async fn update_user(
         {
             return Err(AppError::BadRequest("Такой логин уже занят".into()));
         }
-        state
-            .reassign_identity(&target.username, &new_username)
-            .await?;
+        airegistry_kernel::authorship::reassign(&target.username, &new_username).await;
     }
     // Почта: отсутствует — не трогаем; пустая — очищаем; иначе — ставим (в нижнем регистре).
     let email = match &req.email {
@@ -192,7 +198,8 @@ pub async fn update_user(
         }
         None => target.email.clone(),
     };
-    let updated = state
+    let updated = cx
+        .users
         .update_local_user(id, new_username, name, email, role, req.active)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -219,18 +226,19 @@ fn notify_user_changed(username: &str, actor: &AuthUser) {
     responses((status = 200, body = [LoginEventView]), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn user_logins(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<crate::dto::LoginEventView>>> {
     require_admin(&user)?;
-    let target = state
+    let target = cx
+        .users
         .list_local_users()
         .await?
         .into_iter()
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?;
-    let events = state.list_login_events(&target.username, 100).await?;
+    let events = cx.logins.list_login_events(&target.username, 100).await?;
     Ok(Json(
         events
             .into_iter()
@@ -246,18 +254,19 @@ pub async fn user_logins(
     responses((status = 204), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn reset_user_totp(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     require_admin(&user)?;
-    let target = state
+    let target = cx
+        .users
         .list_local_users()
         .await?
         .into_iter()
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?;
-    state.delete_user_totp(&target.username).await?;
+    cx.totp_repo.delete_user_totp(&target.username).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -269,7 +278,7 @@ pub async fn reset_user_totp(
     responses((status = 204), (status = 400), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn set_password(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
     Json(req): Json<SetPasswordRequest>,
@@ -277,7 +286,7 @@ pub async fn set_password(
     require_admin(&user)?;
     check_password(&req.password)?;
     let hash = password_auth::generate_hash(&req.password);
-    if state.set_local_user_password(id, hash).await? {
+    if cx.users.set_local_user_password(id, hash).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound)
@@ -291,12 +300,13 @@ pub async fn set_password(
     responses((status = 204), (status = 400), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn delete_user(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     require_admin(&user)?;
-    let target = state
+    let target = cx
+        .users
         .list_local_users()
         .await?
         .into_iter()
@@ -309,7 +319,7 @@ pub async fn delete_user(
             "Нельзя удалить собственную учётную запись".into(),
         ));
     }
-    if state.delete_local_user(id).await? {
+    if cx.users.delete_local_user(id).await? {
         if let Some(u) = target {
             notify_user_changed(&u.username, &user);
         }
@@ -352,11 +362,11 @@ pub fn token_view(t: RegistrationToken) -> RegistrationTokenView {
     responses((status = 200, body = [RegistrationTokenView]), (status = 401), (status = 403))
 )]
 pub async fn list_tokens(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<RegistrationTokenView>>> {
     require_admin(&user)?;
-    let tokens = state.list_registration_tokens().await?;
+    let tokens = cx.registration.list_registration_tokens().await?;
     Ok(Json(tokens.into_iter().map(token_view).collect()))
 }
 
@@ -367,7 +377,7 @@ pub async fn list_tokens(
     responses((status = 201, body = RegistrationTokenView), (status = 400), (status = 401), (status = 403))
 )]
 pub async fn create_token(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<CreateTokenRequest>,
 ) -> ApiResult<(StatusCode, Json<RegistrationTokenView>)> {
@@ -379,7 +389,8 @@ pub async fn create_token(
         .note
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
-    let created = state
+    let created = cx
+        .registration
         .create_registration_token(RegistrationTokenNew {
             token: gen_token(),
             role,
@@ -398,12 +409,12 @@ pub async fn create_token(
     responses((status = 204), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn delete_token(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     require_admin(&user)?;
-    if state.delete_registration_token(id).await? {
+    if cx.registration.delete_registration_token(id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound)
@@ -434,11 +445,11 @@ pub fn grant_view(g: OidcRoleGrant) -> OidcRoleGrantView {
     responses((status = 200, body = [OidcRoleGrantView]), (status = 401), (status = 403))
 )]
 pub async fn list_oidc_grants(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<OidcRoleGrantView>>> {
     require_admin(&user)?;
-    let grants = state.list_oidc_role_grants().await?;
+    let grants = cx.grants.list_oidc_role_grants().await?;
     Ok(Json(grants.into_iter().map(grant_view).collect()))
 }
 
@@ -449,7 +460,7 @@ pub async fn list_oidc_grants(
     responses((status = 201, body = OidcRoleGrantView), (status = 400), (status = 401), (status = 403), (status = 409))
 )]
 pub async fn create_oidc_grant(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<CreateOidcRoleGrantRequest>,
 ) -> ApiResult<(StatusCode, Json<OidcRoleGrantView>)> {
@@ -458,7 +469,8 @@ pub async fn create_oidc_grant(
     let role = valid_role(&req.role)?;
     // Правило применяется только к НОВЫМ пользователям ЕЛК. Если такой логин уже
     // есть — роль назначается в списке пользователей, а правило не сработает.
-    if state
+    if cx
+        .users
         .list_local_users()
         .await?
         .iter()
@@ -468,7 +480,8 @@ pub async fn create_oidc_grant(
             "Пользователь с таким логином уже есть — назначьте роль в списке пользователей".into(),
         ));
     }
-    if state
+    if cx
+        .grants
         .list_oidc_role_grants()
         .await?
         .iter()
@@ -482,7 +495,8 @@ pub async fn create_oidc_grant(
         .note
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
-    let created = state
+    let created = cx
+        .grants
         .create_oidc_role_grant(OidcRoleGrantNew {
             username,
             role,
@@ -500,12 +514,12 @@ pub async fn create_oidc_grant(
     responses((status = 204), (status = 401), (status = 403), (status = 404))
 )]
 pub async fn delete_oidc_grant(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     require_admin(&user)?;
-    if state.delete_oidc_role_grant(id).await? {
+    if cx.grants.delete_oidc_role_grant(id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound)
@@ -518,6 +532,42 @@ mod tests {
 
     #[test]
     fn validation() {
+        // Состав ролей объявляет проект — тест плагина заводит свой минимальный.
+        use airegistry_kernel::authz::{RoleDef, RoleModel};
+        airegistry_kernel::authz::set_model(RoleModel {
+            roles: vec![
+                RoleDef {
+                    id: "guest",
+                    label_ru: "Гость",
+                    label_en: "Guest",
+                    caps: &[],
+                    clearance: 0,
+                },
+                RoleDef {
+                    id: "reader",
+                    label_ru: "Читатель",
+                    label_en: "Reader",
+                    caps: &[],
+                    clearance: 1,
+                },
+                RoleDef {
+                    id: "author",
+                    label_ru: "Автор",
+                    label_en: "Author",
+                    caps: &[],
+                    clearance: 2,
+                },
+                RoleDef {
+                    id: "admin",
+                    label_ru: "Администратор",
+                    label_en: "Admin",
+                    caps: &[],
+                    clearance: 3,
+                },
+            ],
+            anonymous: "guest",
+            default: "reader",
+        });
         assert_eq!(norm_username(" E.Sokolova ").unwrap(), "e.sokolova");
         assert!(norm_username("bad user!").is_err());
         assert!(norm_username("").is_err());

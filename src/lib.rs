@@ -11,9 +11,10 @@
 //! ронять уже выданные сессии и всё приложение.
 pub mod dto;
 pub mod handlers;
-pub mod identity;
 pub mod oidc;
+pub mod openapi;
 pub mod setup;
+pub mod store;
 pub mod totp;
 pub mod user_admin;
 
@@ -21,6 +22,46 @@ use axum::routing::{delete, get, post};
 
 use airegistry_kernel::AppState;
 use airegistry_kernel::plugin::{Plugin, PluginManifest};
+
+use std::sync::Arc;
+
+use axum::extract::FromRef;
+
+use crate::store::{
+    LOGIN_EVENT_REPO, LoginEventRepo, OIDC_GRANT_REPO, OidcGrantRepo, REGISTRATION_REPO,
+    RegistrationRepo, TOTP_REPO, TotpRepo, USER_REPO, UserRepo,
+};
+use airegistry_kernel::domain::repository::SettingsRepo;
+use airegistry_plugin_notifications::store::{NOTIFICATION_REPO, NotificationRepo};
+
+/// Контекст плагина: только СВОИ порты, а не «всё хранилище».
+/// Собирается из реестра служб один раз; хендлеры получают его через `FromRef`.
+#[derive(Clone)]
+pub struct AuthCtx {
+    pub users: Arc<dyn UserRepo>,
+    pub logins: Arc<dyn LoginEventRepo>,
+    pub totp_repo: Arc<dyn TotpRepo>,
+    pub registration: Arc<dyn RegistrationRepo>,
+    pub grants: Arc<dyn OidcGrantRepo>,
+    /// Оповещение админов о заявках на регистрацию.
+    pub notifications: Arc<dyn NotificationRepo>,
+    /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
+    pub settings: Arc<dyn SettingsRepo>,
+}
+
+impl FromRef<AppState> for AuthCtx {
+    fn from_ref(p: &AppState) -> Self {
+        AuthCtx {
+            users: p.require::<dyn UserRepo>(),
+            logins: p.require::<dyn LoginEventRepo>(),
+            totp_repo: p.require::<dyn TotpRepo>(),
+            registration: p.require::<dyn RegistrationRepo>(),
+            grants: p.require::<dyn OidcGrantRepo>(),
+            notifications: p.require::<dyn NotificationRepo>(),
+            settings: p.require::<dyn SettingsRepo>(),
+        }
+    }
+}
 
 pub use handlers::{
     client_meta, cookie_secure, directory, directory_entries, email_of, init, local_login_enabled,
@@ -36,9 +77,23 @@ impl Plugin for AuthPlugin {
         PluginManifest {
             id: "auth",
             name: "Аутентификация и учётные записи",
-            deps: &[],
+            deps: &["notifications"],
             default_enabled: true,
+            requires: &[
+                USER_REPO,
+                LOGIN_EVENT_REPO,
+                TOTP_REPO,
+                REGISTRATION_REPO,
+                OIDC_GRANT_REPO,
+                NOTIFICATION_REPO,
+                "SettingsRepo",
+            ],
+            provides: &[],
         }
+    }
+
+    fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
+        Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
     }
 
     fn routes(&self) -> axum::Router<AppState> {
@@ -61,11 +116,6 @@ impl Plugin for AuthPlugin {
             .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
             .route("/users", get(handlers::users))
-            .route("/admin/identities", get(identity::list_identities))
-            .route(
-                "/admin/identity/reassign",
-                post(identity::reassign_identity),
-            )
             .route(
                 "/admin/users",
                 get(user_admin::list_users).post(user_admin::create_user),

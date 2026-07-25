@@ -150,7 +150,7 @@ pub struct SetPasswordRequest {
 }
 
 impl LoginEventView {
-    pub fn of(e: airegistry_kernel::domain::models::LoginEvent) -> Self {
+    pub fn of(e: crate::store::LoginEvent) -> Self {
         LoginEventView {
             occurred_at: e.occurred_at.to_rfc3339(),
             method: e.method,

@@ -7,13 +7,12 @@
 //!
 //! Флаг завершения персистится в настройках (`setup.completed`), поэтому переживает
 //! рестарт и шарится между подами. Снимок флагов конфигурации делается на старте.
+use crate::AuthCtx;
 use std::sync::OnceLock;
 
 use axum::{Json, extract::State};
 use serde::Serialize;
 
-use airegistry_kernel::AppState;
-use airegistry_kernel::domain::access::Role;
 use airegistry_kernel::error::{ApiResult, AppError};
 use airegistry_kernel::session::CurrentUser;
 
@@ -62,8 +61,9 @@ fn production_ready(f: &SetupFlags) -> bool {
         && (!f.prod_mode || f.cors_locked)
 }
 
-async fn is_completed(state: &AppState) -> ApiResult<bool> {
-    Ok(state
+async fn is_completed(cx: &AuthCtx) -> ApiResult<bool> {
+    Ok(cx
+        .settings
         .get_settings()
         .await?
         .get(COMPLETED_KEY)
@@ -80,9 +80,9 @@ pub struct SetupState {
 /// Публичный минимальный статус для гейта на фронте (без секретов и без авторизации).
 #[utoipa::path(get, path = "/api/v1/setup/state", tag = "setup",
     responses((status = 200, body = SetupState)))]
-pub async fn state(State(state): State<AppState>) -> ApiResult<Json<SetupState>> {
+pub async fn state(State(cx): State<AuthCtx>) -> ApiResult<Json<SetupState>> {
     let f = flags()?;
-    let needs_setup = f.prod_mode && !is_completed(&state).await?;
+    let needs_setup = f.prod_mode && !is_completed(&cx).await?;
     Ok(Json(SetupState { needs_setup }))
 }
 
@@ -119,15 +119,18 @@ pub struct SetupStatus {
     responses((status = 200, body = SetupStatus), (status = 401), (status = 403))
 )]
 pub async fn status(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupStatus>> {
-    if user.role != Role::Admin {
+    if !user.role.can(airegistry_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     let f = flags()?;
-    let completed = is_completed(&state).await?;
-    let registry_empty = state.list().await?.is_empty();
+    let completed = is_completed(&cx).await?;
+    // Есть ли в реестре объекты — знает владелец объектов, спрашиваем через шов.
+    let registry_empty = airegistry_kernel::suggestions::used_values("object")
+        .await
+        .is_empty();
     Ok(Json(SetupStatus {
         database: f.database,
         strong_auth_secret: f.strong_auth_secret,
@@ -155,10 +158,10 @@ pub async fn status(
     responses((status = 200, body = SetupState), (status = 401), (status = 403), (status = 409))
 )]
 pub async fn complete(
-    State(state): State<AppState>,
+    State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupState>> {
-    if user.role != Role::Admin {
+    if !user.role.can(airegistry_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     let f = flags()?;
@@ -167,7 +170,7 @@ pub async fn complete(
             "Не выполнены ключевые требования прода — завершение недоступно".into(),
         ));
     }
-    state
+    cx.settings
         .put_settings(vec![(COMPLETED_KEY.to_string(), "true".to_string())])
         .await?;
     tracing::info!("First Setup completed by {}", user.sub);

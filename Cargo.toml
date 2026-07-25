@@ -12,6 +12,8 @@ edition = "2024"
 # и она обязана работать независимо от того, включён этот плагин или нет.
 [dependencies]
 airegistry-kernel = { path = "../../kernel" }
+# Оповещение админов о заявке на регистрацию — тип и порт уведомлений.
+airegistry-plugin-notifications = { path = "../notifications" }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 serde = { version = "1", features = ["derive"] }
@@ -37,3 +39,4 @@ urlencoding = "2"
 totp-rs = { version = "5", features = ["qr", "gen_secret", "otpauth"] }
 woothee = "0.13"
 tracing = "0.1"
+async-trait = "0.1"
