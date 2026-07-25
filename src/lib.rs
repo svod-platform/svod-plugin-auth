@@ -92,6 +92,10 @@ impl Plugin for AuthPlugin {
         }
     }
 
+    fn configure(&self, settings: &airegistry_kernel::domain::settings::Settings) {
+        self.apply(settings);
+    }
+
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
         Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
     }
@@ -149,5 +153,53 @@ impl Plugin for AuthPlugin {
             .route("/setup/state", get(setup::state))
             .route("/setup/status", get(setup::status))
             .route("/setup/complete", post(setup::complete))
+    }
+}
+
+/// Конфиг OIDC-клиента из эффективных настроек. None — issuer не задан.
+/// Строится ЗДЕСЬ: форму настроек ЕЛК знает плагин входа, а не оболочка.
+pub fn oidc_config(s: &airegistry_kernel::domain::settings::Settings) -> Option<OidcConfig> {
+    if !s.oidc_configured() {
+        return None;
+    }
+    Some(OidcConfig {
+        issuer: s.oidc_issuer.trim().to_string(),
+        client_id: or_default(&s.oidc_client_id, "airegistry-api"),
+        client_secret: if s.oidc_client_secret.is_empty() {
+            "airegistry-oidc-secret".into()
+        } else {
+            s.oidc_client_secret.clone()
+        },
+        redirect_uri: or_default(
+            &s.oidc_redirect_uri,
+            "http://localhost:8080/api/v1/auth/oidc/callback",
+        ),
+        post_login_url: or_default(&s.oidc_post_login_url, "http://localhost:5173/catalog"),
+    })
+}
+
+/// Значение или подстановка, если пусто.
+fn or_default(v: &str, default: &str) -> String {
+    let t = v.trim();
+    if t.is_empty() {
+        default.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+impl AuthPlugin {
+    /// Применить настройки: пересобрать клиента ЕЛК. Секрет подписи и признак
+    /// авто-перехода приходят из окружения — они относятся к запуску, а не к
+    /// редактируемым настройкам.
+    fn apply(&self, s: &airegistry_kernel::domain::settings::Settings) {
+        let cfg = oidc_config(s);
+        let secret = std::env::var("AUTH_SECRET").unwrap_or_default();
+        let auto = std::env::var("DISABLE_OIDC_AUTO_REDIRECT")
+            .map(|v| !matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(true);
+        tokio::spawn(async move {
+            oidc::init(cfg, secret, auto).await;
+        });
     }
 }

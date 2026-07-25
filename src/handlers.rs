@@ -215,6 +215,8 @@ pub fn directory_entries() -> Vec<airegistry_kernel::directory::DirectoryEntry> 
         .map(|a| airegistry_kernel::directory::DirectoryEntry {
             username: a.username.clone(),
             name: a.name.clone(),
+            email: Some(a.email.clone()).filter(|e| !e.trim().is_empty()),
+            role: a.role.key().to_string(),
         })
         .collect()
 }
