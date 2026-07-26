@@ -1,0 +1,94 @@
+//! Таблицы плагина: он привозит их с собой.
+//!
+//! Раньше DDL лежал в общем каталоге миграций продукта — плагин был
+//! несамодостаточен, и новый проект на платформе вынужден был копировать чужие
+//! миграции целиком, вместе с таблицами, которые ему не нужны.
+//!
+//! **Существующие установки не трогаются.** Первая миграция помечена
+//! отметкой-признаком: если таблица уже есть (её создали общие миграции), она
+//! отмечается как применённая и НЕ выполняется. В новом проекте, где таблиц
+//! нет, плагин создаёт их сам — ради этого перенос и делается.
+use airegistry_kernel::migrations::Migration;
+
+/// Учётные записи, журнал входов, второй фактор, приглашения и роли ЕЛК.
+pub const MIGRATIONS: &[Migration] = &[Migration::baseline(
+    "2026-07-26-000000_auth_tables",
+    "local_users",
+    "CREATE TABLE local_users (
+    id uuid NOT NULL,
+    username text NOT NULL,
+    name text NOT NULL,
+    email text,
+    role text NOT NULL,
+    password_hash text,
+    active boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    created_by text NOT NULL,
+    source text DEFAULT 'local'::text NOT NULL
+);
+ALTER TABLE ONLY local_users
+    ADD CONSTRAINT local_users_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY local_users
+    ADD CONSTRAINT local_users_username_key UNIQUE (username);
+CREATE TABLE registration_tokens (
+    id uuid NOT NULL,
+    token text NOT NULL,
+    role text NOT NULL,
+    note text,
+    expires_at timestamp with time zone NOT NULL,
+    used_at timestamp with time zone,
+    used_by text,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+ALTER TABLE ONLY registration_tokens
+    ADD CONSTRAINT registration_tokens_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY registration_tokens
+    ADD CONSTRAINT registration_tokens_token_key UNIQUE (token);
+CREATE TABLE user_login_events (
+    id uuid NOT NULL,
+    username text NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    method text NOT NULL,
+    success boolean NOT NULL,
+    ip text,
+    user_agent text,
+    browser text,
+    os text
+);
+ALTER TABLE ONLY user_login_events
+    ADD CONSTRAINT user_login_events_pkey PRIMARY KEY (id);
+CREATE INDEX idx_login_events_fail ON user_login_events USING btree (username, occurred_at) WHERE (NOT success);
+CREATE INDEX idx_login_events_user_time ON user_login_events USING btree (username, occurred_at DESC);
+CREATE TABLE user_totp (
+    username text NOT NULL,
+    secret text NOT NULL,
+    enabled boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    confirmed_at timestamp with time zone
+);
+ALTER TABLE ONLY user_totp
+    ADD CONSTRAINT user_totp_pkey PRIMARY KEY (username);
+CREATE TABLE totp_recovery_codes (
+    id uuid NOT NULL,
+    username text NOT NULL,
+    code_hash text NOT NULL,
+    used_at timestamp with time zone
+);
+ALTER TABLE ONLY totp_recovery_codes
+    ADD CONSTRAINT totp_recovery_codes_pkey PRIMARY KEY (id);
+CREATE INDEX idx_recovery_user ON totp_recovery_codes USING btree (username);
+CREATE TABLE oidc_role_grants (
+    id uuid NOT NULL,
+    username text NOT NULL,
+    role text NOT NULL,
+    note text,
+    applied_at timestamp with time zone,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+ALTER TABLE ONLY oidc_role_grants
+    ADD CONSTRAINT oidc_role_grants_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY oidc_role_grants
+    ADD CONSTRAINT oidc_role_grants_username_key UNIQUE (username);",
+)];

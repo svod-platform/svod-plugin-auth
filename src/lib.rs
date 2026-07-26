@@ -15,6 +15,7 @@ mod jwt;
 pub mod oidc;
 pub mod openapi;
 pub mod pg;
+mod schema_sql;
 pub mod setup;
 pub mod store;
 pub mod totp;
@@ -170,6 +171,11 @@ impl Plugin for AuthPlugin {
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
         Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
+    }
+
+    /// Свои таблицы плагин привозит с собой.
+    fn migrations(&self) -> &'static [airegistry_kernel::migrations::Migration] {
+        schema_sql::MIGRATIONS
     }
 
     fn routes(&self) -> axum::Router<AppState> {
