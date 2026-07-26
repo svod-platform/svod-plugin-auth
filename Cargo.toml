@@ -15,7 +15,6 @@ edition = "2024"
 [dependencies]
 airegistry-kernel = { path = "../../kernel", version = "0.1" }
 # Оповещение админов о заявке на регистрацию — тип и порт уведомлений.
-airegistry-plugin-notifications = { path = "../notifications", version = "0.1" }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 serde = { version = "1", features = ["derive"] }

@@ -809,40 +809,23 @@ pub async fn forgot_password(
             u.source == "local"
                 && u.email.as_deref().map(str::to_lowercase).as_deref() == Some(email.as_str())
         });
-        // Адресаты — все администраторы (локальные из БД + встроенные аккаунты).
-        let mut admins: std::collections::BTreeSet<String> = users
-            .iter()
-            .filter(|u| u.active && u.role == "admin")
-            .map(|u| u.username.clone())
-            .collect();
-        admins.extend(
-            directory()
-                .into_iter()
-                .filter(|u| u.role == "admin")
-                .map(|u| u.username),
-        );
         let who = matched
             .map(|u| format!("{} ({email})", u.username))
             .unwrap_or_else(|| email.clone());
-        let message = format!("Запрос на сброс пароля: {who}");
-        let now = chrono::Utc::now().to_rfc3339();
-        let rows: Vec<airegistry_plugin_notifications::store::Notification> = admins
-            .into_iter()
-            .map(
-                |recipient| airegistry_plugin_notifications::store::Notification {
-                    id: uuid::Uuid::new_v4(),
-                    recipient,
-                    code: "password_reset_request".into(),
-                    object_id: uuid::Uuid::nil(),
-                    message: message.clone(),
-                    occurred_at: now.clone(),
-                    read: false,
-                },
-            )
-            .collect();
-        if !rows.is_empty() {
-            let _ = cx.notifications.insert_notifications(rows).await;
-        }
+        // Событие, а не запись в чужую таблицу: КОМУ показать и как доставить
+        // (в интерфейсе, письмом) — дело плагина уведомлений. Раньше вход сам
+        // собирал список администраторов и писал строки в его хранилище, то
+        // есть зависел от него компиляцией.
+        let mut ev = airegistry_kernel::events::Event::admin(
+            "auth",
+            "password_reset_request".into(),
+            who.clone(),
+            chrono::Utc::now().to_rfc3339(),
+        );
+        ev.message = format!("Запрос на сброс пароля: {who}");
+        ev.audience_roles = vec!["admin".into()];
+        airegistry_kernel::events::notify(&cx.platform, &ev, "").await;
+        airegistry_kernel::events::publish(&cx.platform, ev);
         tracing::info!(
             "password reset request for {email} (matched local user: {})",
             matched.is_some()

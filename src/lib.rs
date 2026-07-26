@@ -24,7 +24,7 @@ use airegistry_kernel::platform::Port;
 use axum::routing::{delete, get, post};
 
 use airegistry_kernel::AppState;
-use airegistry_kernel::plugin::{Plugin, PluginDep, PluginManifest};
+use airegistry_kernel::plugin::{Plugin, PluginManifest};
 
 use std::sync::Arc;
 
@@ -32,7 +32,6 @@ use axum::extract::FromRef;
 
 use crate::store::{LoginEventRepo, OidcGrantRepo, RegistrationRepo, TotpRepo, UserRepo};
 use airegistry_kernel::domain::repository::SettingsRepo;
-use airegistry_plugin_notifications::store::NotificationRepo;
 
 /// Контекст плагина: только СВОИ порты, а не «всё хранилище».
 /// Собирается из реестра служб один раз; хендлеры получают его через `FromRef`.
@@ -43,8 +42,6 @@ pub struct AuthCtx {
     pub totp_repo: Arc<dyn TotpRepo>,
     pub registration: Arc<dyn RegistrationRepo>,
     pub grants: Arc<dyn OidcGrantRepo>,
-    /// Оповещение админов о заявках на регистрацию.
-    pub notifications: Arc<dyn NotificationRepo>,
     /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
     pub settings: Arc<dyn SettingsRepo>,
     /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
@@ -65,7 +62,6 @@ impl FromRef<AppState> for AuthCtx {
             totp_repo: p.require::<dyn TotpRepo>(),
             registration: p.require::<dyn RegistrationRepo>(),
             grants: p.require::<dyn OidcGrantRepo>(),
-            notifications: p.require::<dyn NotificationRepo>(),
             settings: p.require::<dyn SettingsRepo>(),
             session: p.require::<dyn airegistry_kernel::session::Session>(),
             platform: p.clone(),
@@ -90,10 +86,10 @@ impl Plugin for AuthPlugin {
             version: env!("CARGO_PKG_VERSION"),
             kernel: ">=0.1, <0.2",
             name: "Аутентификация и учётные записи",
-            deps: &[PluginDep {
-                id: "notifications",
-                version: ">=0.1, <0.2",
-            }],
+            // Зависимостей от других плагинов нет: оповещение администраторов
+            // о запросе сброса пароля идёт СОБЫТИЕМ через шину, а кто и как его
+            // покажет — дело плагина уведомлений.
+            deps: &[],
             default_enabled: true,
             requires: &[
                 <dyn store::UserRepo as Port>::NAME,
@@ -101,7 +97,6 @@ impl Plugin for AuthPlugin {
                 <dyn store::TotpRepo as Port>::NAME,
                 <dyn store::RegistrationRepo as Port>::NAME,
                 <dyn store::OidcGrantRepo as Port>::NAME,
-                <dyn airegistry_plugin_notifications::store::NotificationRepo as Port>::NAME,
                 <dyn airegistry_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
             provides: &[],
