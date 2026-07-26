@@ -19,6 +19,7 @@ pub mod store;
 pub mod totp;
 pub mod user_admin;
 
+use airegistry_kernel::platform::Port;
 use axum::routing::{delete, get, post};
 
 use airegistry_kernel::AppState;
@@ -28,12 +29,9 @@ use std::sync::Arc;
 
 use axum::extract::FromRef;
 
-use crate::store::{
-    LOGIN_EVENT_REPO, LoginEventRepo, OIDC_GRANT_REPO, OidcGrantRepo, REGISTRATION_REPO,
-    RegistrationRepo, TOTP_REPO, TotpRepo, USER_REPO, UserRepo,
-};
+use crate::store::{LoginEventRepo, OidcGrantRepo, RegistrationRepo, TotpRepo, UserRepo};
 use airegistry_kernel::domain::repository::SettingsRepo;
-use airegistry_plugin_notifications::store::{NOTIFICATION_REPO, NotificationRepo};
+use airegistry_plugin_notifications::store::NotificationRepo;
 
 /// Контекст плагина: только СВОИ порты, а не «всё хранилище».
 /// Собирается из реестра служб один раз; хендлеры получают его через `FromRef`.
@@ -97,13 +95,13 @@ impl Plugin for AuthPlugin {
             }],
             default_enabled: true,
             requires: &[
-                USER_REPO,
-                LOGIN_EVENT_REPO,
-                TOTP_REPO,
-                REGISTRATION_REPO,
-                OIDC_GRANT_REPO,
-                NOTIFICATION_REPO,
-                "SettingsRepo",
+                <dyn store::UserRepo as Port>::NAME,
+                <dyn store::LoginEventRepo as Port>::NAME,
+                <dyn store::TotpRepo as Port>::NAME,
+                <dyn store::RegistrationRepo as Port>::NAME,
+                <dyn store::OidcGrantRepo as Port>::NAME,
+                <dyn airegistry_plugin_notifications::store::NotificationRepo as Port>::NAME,
+                <dyn airegistry_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
             provides: &[],
         }
@@ -159,21 +157,17 @@ impl Plugin for AuthPlugin {
                 .get::<airegistry_kernel::authz::RoleModel>()
                 .as_deref(),
         )?;
-        platform.provide::<airegistry_kernel::session::Session>(
-            airegistry_kernel::session::SESSION,
-            std::sync::Arc::new(session),
-        );
+        platform.provide::<airegistry_kernel::session::Session>(std::sync::Arc::new(session));
         pg::provide(storage, platform);
         // Справочник людей платформы закрывает плагин учёток: встроенные
         // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
         // реестр рядом со своими портами — раньше он лежал в глобальном
         // провайдере, и второе приложение перетирало справочник первого.
-        platform.provide::<dyn airegistry_kernel::directory::Directory>(
-            airegistry_kernel::directory::DIRECTORY,
-            std::sync::Arc::new(AccountsDirectory {
+        platform.provide::<dyn airegistry_kernel::directory::Directory>(std::sync::Arc::new(
+            AccountsDirectory {
                 users: platform.require::<dyn store::UserRepo>(),
-            }),
-        );
+            },
+        ));
 
         Ok(())
     }

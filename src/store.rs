@@ -9,17 +9,6 @@ use uuid::Uuid;
 
 use airegistry_kernel::error::ApiResult;
 
-/// Имя порта для манифеста и реестра служб.
-pub const USER_REPO: &str = "UserRepo";
-/// Имя порта для манифеста и реестра служб.
-pub const LOGIN_EVENT_REPO: &str = "LoginEventRepo";
-/// Имя порта для манифеста и реестра служб.
-pub const TOTP_REPO: &str = "TotpRepo";
-/// Имя порта для манифеста и реестра служб.
-pub const REGISTRATION_REPO: &str = "RegistrationRepo";
-/// Имя порта для манифеста и реестра служб.
-pub const OIDC_GRANT_REPO: &str = "OidcGrantRepo";
-
 /// Одноразовая ссылка регистрации локального пользователя.
 #[derive(Debug, Clone)]
 pub struct RegistrationToken {
@@ -235,3 +224,13 @@ pub trait OidcGrantRepo: Send + Sync {
     /// Удалить предназначенную роль ЕЛК. true — если была.
     async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool>;
 }
+
+airegistry_kernel::port!(dyn UserRepo, "UserRepo");
+
+airegistry_kernel::port!(dyn LoginEventRepo, "LoginEventRepo");
+
+airegistry_kernel::port!(dyn TotpRepo, "TotpRepo");
+
+airegistry_kernel::port!(dyn RegistrationRepo, "RegistrationRepo");
+
+airegistry_kernel::port!(dyn OidcGrantRepo, "OidcGrantRepo");

@@ -1202,20 +1202,17 @@ fn default_role(platform: &airegistry_kernel::platform::Platform) -> String {
 }
 
 pub fn provide(storage: &Storage, platform: &mut airegistry_kernel::platform::Platform) {
-    use crate::store::{
-        LOGIN_EVENT_REPO, OIDC_GRANT_REPO, REGISTRATION_REPO, TOTP_REPO, USER_REPO,
-    };
     match storage {
         Storage::Postgres(pool) => {
             let s = Arc::new(PgAuth {
                 pool: pool.clone(),
                 default_role: default_role(platform),
             });
-            platform.provide::<dyn UserRepo>(USER_REPO, s.clone());
-            platform.provide::<dyn LoginEventRepo>(LOGIN_EVENT_REPO, s.clone());
-            platform.provide::<dyn TotpRepo>(TOTP_REPO, s.clone());
-            platform.provide::<dyn RegistrationRepo>(REGISTRATION_REPO, s.clone());
-            platform.provide::<dyn OidcGrantRepo>(OIDC_GRANT_REPO, s);
+            platform.provide::<dyn UserRepo>(s.clone());
+            platform.provide::<dyn LoginEventRepo>(s.clone());
+            platform.provide::<dyn TotpRepo>(s.clone());
+            platform.provide::<dyn RegistrationRepo>(s.clone());
+            platform.provide::<dyn OidcGrantRepo>(s);
         }
         Storage::Memory { seed_demo } => {
             let s = Arc::new(MemAuth {
@@ -1227,11 +1224,11 @@ pub fn provide(storage: &Storage, platform: &mut airegistry_kernel::platform::Pl
             if *seed_demo {
                 *s.local_users.write().unwrap() = demo_local_users();
             }
-            platform.provide::<dyn UserRepo>(USER_REPO, s.clone());
-            platform.provide::<dyn LoginEventRepo>(LOGIN_EVENT_REPO, s.clone());
-            platform.provide::<dyn TotpRepo>(TOTP_REPO, s.clone());
-            platform.provide::<dyn RegistrationRepo>(REGISTRATION_REPO, s.clone());
-            platform.provide::<dyn OidcGrantRepo>(OIDC_GRANT_REPO, s);
+            platform.provide::<dyn UserRepo>(s.clone());
+            platform.provide::<dyn LoginEventRepo>(s.clone());
+            platform.provide::<dyn TotpRepo>(s.clone());
+            platform.provide::<dyn RegistrationRepo>(s.clone());
+            platform.provide::<dyn OidcGrantRepo>(s);
         }
     }
 }
