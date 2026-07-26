@@ -268,6 +268,8 @@ impl From<LoginEventRow> for LoginEvent {
 /// Учётные данные в Postgres.
 pub struct PgAuth {
     pool: PgPool,
+    /// Роль нового пользователя из ЕЛК — из модели ролей приложения.
+    default_role: String,
 }
 
 #[async_trait]
@@ -405,13 +407,7 @@ impl UserRepo for PgAuth {
             .await
             .optional()
             .map_err(internal)?;
-            let role = granted.unwrap_or_else(|| {
-                airegistry_kernel::domain::access::Role::new(
-                    airegistry_kernel::authz::default_role(),
-                )
-                .key()
-                .to_string()
-            });
+            let role = granted.unwrap_or_else(|| self.default_role.clone());
             let ins = LocalUserInsert {
                 id: Uuid::new_v4(),
                 username: username.to_string(),
@@ -769,6 +765,8 @@ impl OidcGrantRepo for PgAuth {
 /// Учётные данные в памяти (демо и тесты).
 #[derive(Default)]
 pub struct MemAuth {
+    /// Роль нового пользователя из ЕЛК — из модели ролей приложения.
+    default_role: String,
     /// Локальные пользователи: (запись, хэш пароля).
     local_users: RwLock<Vec<(LocalUser, String)>>,
     reg_tokens: RwLock<Vec<RegistrationToken>>,
@@ -879,11 +877,7 @@ impl UserRepo for MemAuth {
                     gr.applied_at = Some(now);
                     gr.role.clone()
                 }
-                None => airegistry_kernel::domain::access::Role::new(
-                    airegistry_kernel::authz::default_role(),
-                )
-                .key()
-                .to_string(),
+                None => self.default_role.clone(),
             }
         };
         let rec = LocalUser {
@@ -1199,13 +1193,24 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
 ///
 /// Пять портов закрывает один объект: у них общая область согласованности —
 /// учётка, её второй фактор, её журнал входов и её роль из ЕЛК.
+/// Роль по умолчанию для новых пользователей — из модели ролей приложения.
+fn default_role(platform: &airegistry_kernel::platform::Platform) -> String {
+    platform
+        .get::<airegistry_kernel::authz::RoleModel>()
+        .map(|m| m.default.to_string())
+        .unwrap_or_else(|| "reader".into())
+}
+
 pub fn provide(storage: &Storage, platform: &mut airegistry_kernel::platform::Platform) {
     use crate::store::{
         LOGIN_EVENT_REPO, OIDC_GRANT_REPO, REGISTRATION_REPO, TOTP_REPO, USER_REPO,
     };
     match storage {
         Storage::Postgres(pool) => {
-            let s = Arc::new(PgAuth { pool: pool.clone() });
+            let s = Arc::new(PgAuth {
+                pool: pool.clone(),
+                default_role: default_role(platform),
+            });
             platform.provide::<dyn UserRepo>(USER_REPO, s.clone());
             platform.provide::<dyn LoginEventRepo>(LOGIN_EVENT_REPO, s.clone());
             platform.provide::<dyn TotpRepo>(TOTP_REPO, s.clone());
@@ -1213,7 +1218,10 @@ pub fn provide(storage: &Storage, platform: &mut airegistry_kernel::platform::Pl
             platform.provide::<dyn OidcGrantRepo>(OIDC_GRANT_REPO, s);
         }
         Storage::Memory { seed_demo } => {
-            let s = Arc::new(MemAuth::default());
+            let s = Arc::new(MemAuth {
+                default_role: default_role(platform),
+                ..MemAuth::default()
+            });
             // Демо-учётки — знание плагина входа: кнопки «войти как…» на форме
             // входа существуют ровно потому, что здесь есть эти пользователи.
             if *seed_demo {

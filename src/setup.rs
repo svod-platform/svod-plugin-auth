@@ -122,7 +122,7 @@ pub async fn status(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupStatus>> {
-    if !user.role.can(airegistry_kernel::authz::caps::ADMIN) {
+    if !user.can(airegistry_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     let f = flags()?;
@@ -161,7 +161,7 @@ pub async fn complete(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupState>> {
-    if !user.role.can(airegistry_kernel::authz::caps::ADMIN) {
+    if !user.can(airegistry_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     let f = flags()?;

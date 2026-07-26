@@ -121,12 +121,16 @@ impl Plugin for AuthPlugin {
         }));
     }
 
-    fn configure(&self, settings: &airegistry_kernel::domain::settings::Settings) {
+    fn configure(
+        &self,
+        platform: &AppState,
+        settings: &airegistry_kernel::domain::settings::Settings,
+    ) {
         self.apply(settings);
         // Состояние первичной настройки (экран First Setup) собирает сам вход:
         // это его экран. Раньше десять флагов для него заполняла оболочка —
         // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
-        let i = airegistry_kernel::platform::install();
+        let i = platform.install();
         let admin_access =
             settings.oidc_configured() || crate::handlers::has_bootstrap_admin() || i.demo_data;
         crate::setup::init(crate::setup::SetupFlags {
@@ -154,7 +158,12 @@ impl Plugin for AuthPlugin {
         storage: &airegistry_kernel::storage::Storage,
         platform: &mut airegistry_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
-        crate::handlers::init_from_env()?;
+        crate::handlers::init_from_env(
+            platform.install(),
+            platform
+                .get::<airegistry_kernel::authz::RoleModel>()
+                .as_deref(),
+        )?;
         pg::provide(storage, platform);
         Ok(())
     }

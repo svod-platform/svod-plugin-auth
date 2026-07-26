@@ -53,7 +53,7 @@ pub fn cookie_secure() -> bool {
 
 /// Демо-аккаунты (пароль у всех `demo`). Логины совпадают с `created_by` в сидах —
 /// владение картами привязывается корректно. Только для dev/демо.
-fn demo_accounts() -> Vec<Account> {
+fn demo_accounts(default_role: &str) -> Vec<Account> {
     let h = |p: &str| password_auth::generate_hash(p);
     let a = |username: &str, name: &str, role: Role| Account {
         username: username.into(),
@@ -68,11 +68,7 @@ fn demo_accounts() -> Vec<Account> {
         a("p.vasilev", "П. Р. Васильев", Role::new("author")),
         a("m.koroleva", "М. В. Королёва", Role::new("moderator")),
         a("admin", "Администратор", Role::new("admin")),
-        a(
-            "reader",
-            "Читатель",
-            Role::new(airegistry_kernel::authz::default_role()),
-        ),
+        a("reader", "Читатель", Role::new(default_role)),
     ]
 }
 
@@ -94,10 +90,13 @@ fn demo_accounts() -> Vec<Account> {
 ///   прода без ЕЛК;
 /// - `DISABLE_LOCAL_LOGIN` — оставить только вход через ЕЛК;
 /// - `COOKIE_SECURE` — флаг `Secure` у cookie сессии (только за HTTPS).
-pub fn init_from_env() -> anyhow::Result<()> {
+pub fn init_from_env(
+    install: airegistry_kernel::platform::Install,
+    model: Option<&airegistry_kernel::authz::RoleModel>,
+) -> anyhow::Result<()> {
     use airegistry_kernel::config::{flag, secret_var, str_var};
 
-    let prod = airegistry_kernel::platform::prod_mode();
+    let prod = install.prod_mode;
     let secret = match secret_var("AUTH_SECRET").filter(|s| !s.trim().is_empty()) {
         Some(s) => s,
         None if prod => anyhow::bail!(
@@ -119,10 +118,11 @@ pub fn init_from_env() -> anyhow::Result<()> {
     );
     init(
         secret,
-        airegistry_kernel::platform::demo_data(),
+        install.demo_data,
         bootstrap_admin,
         !flag("DISABLE_LOCAL_LOGIN"),
         flag("COOKIE_SECURE"),
+        model.map(|m| m.default).unwrap_or("reader"),
     );
     Ok(())
 }
@@ -150,10 +150,11 @@ pub fn init(
     bootstrap_admin: Option<(String, String)>,
     local_login_enabled: bool,
     cookie_secure: bool,
+    default_role: &str,
 ) {
     let _ = COOKIE_SECURE.set(cookie_secure);
     let mut accounts = if seed_demo {
-        demo_accounts()
+        demo_accounts(default_role)
     } else {
         Vec::new()
     };
@@ -535,7 +536,7 @@ pub async fn totp_status(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<TotpStatusResponse>> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     let enabled = matches!(cx.totp_repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled);
@@ -559,7 +560,7 @@ pub async fn totp_setup(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<TotpSetupResponse>> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     if matches!(cx.totp_repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled) {
@@ -586,7 +587,7 @@ pub async fn totp_enable(
     CurrentUser(user): CurrentUser,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<Json<TotpEnableResponse>> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     let t = cx
@@ -619,7 +620,7 @@ pub async fn totp_disable(
     CurrentUser(user): CurrentUser,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<StatusCode> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     let t = cx
@@ -857,7 +858,7 @@ pub async fn forgot_password(
     responses((status = 200, body = UserInfo), (status = 401))
 )]
 pub async fn me(CurrentUser(user): CurrentUser) -> ApiResult<Json<UserInfo>> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     Ok(Json(info(&user.sub, &user.name, user.role.clone())))
@@ -873,7 +874,7 @@ pub async fn users(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<UserInfo>>> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     let mut list = directory();

@@ -30,10 +30,10 @@ use airegistry_kernel::error::{ApiResult, AppError};
 use airegistry_kernel::session::CurrentUser;
 
 fn require_admin(user: &AuthUser) -> ApiResult<()> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    if !user.role.can(airegistry_kernel::authz::caps::ADMIN) {
+    if !user.can(airegistry_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     Ok(())
@@ -54,14 +54,15 @@ fn view(u: LocalUser) -> LocalUserView {
 }
 
 /// Валидная назначаемая роль (не гость) → машинный ключ.
-pub fn valid_role(s: &str) -> ApiResult<String> {
+pub fn valid_role(
+    model: Option<&airegistry_kernel::authz::RoleModel>,
+    s: &str,
+) -> ApiResult<String> {
     // Состав ролей объявляет проект — сверяем с ЕГО моделью, а не с перечислением.
+    // Модель приходит из реестра служб приложения (раньше — из глобала).
     // Регистр не важен (как и раньше при разборе перечисления).
     let key = s.trim().to_lowercase();
-    let known = airegistry_kernel::authz::model()
-        .map(|m| m.roles.iter().any(|r| r.id == key))
-        .unwrap_or(false);
-    if known && key != airegistry_kernel::authz::anonymous() {
+    if model.is_some_and(|m| m.assignable(&key)) {
         Ok(key)
     } else {
         Err(AppError::BadRequest("Недопустимая роль".into()))
@@ -124,7 +125,7 @@ pub async fn create_user(
     if name.is_empty() {
         return Err(AppError::BadRequest("Имя обязательно".into()));
     }
-    let role = valid_role(&req.role)?;
+    let role = valid_role(user.model.as_deref(), &req.role)?;
     check_password(&req.password)?;
     let email = req
         .email
@@ -163,7 +164,7 @@ pub async fn update_user(
     if name.is_empty() {
         return Err(AppError::BadRequest("Имя обязательно".into()));
     }
-    let role = valid_role(&req.role)?;
+    let role = valid_role(user.model.as_deref(), &req.role)?;
     let users = cx.users.list_local_users().await?;
     let target = users
         .iter()
@@ -382,7 +383,7 @@ pub async fn create_token(
     Json(req): Json<CreateTokenRequest>,
 ) -> ApiResult<(StatusCode, Json<RegistrationTokenView>)> {
     require_admin(&user)?;
-    let role = valid_role(&req.role)?;
+    let role = valid_role(user.model.as_deref(), &req.role)?;
     let days = req.expires_days.unwrap_or(7).clamp(1, 90);
     let expires_at = chrono::Utc::now() + chrono::Duration::days(days);
     let note = req
@@ -466,7 +467,7 @@ pub async fn create_oidc_grant(
 ) -> ApiResult<(StatusCode, Json<OidcRoleGrantView>)> {
     require_admin(&user)?;
     let username = norm_username(&req.username)?;
-    let role = valid_role(&req.role)?;
+    let role = valid_role(user.model.as_deref(), &req.role)?;
     // Правило применяется только к НОВЫМ пользователям ЕЛК. Если такой логин уже
     // есть — роль назначается в списке пользователей, а правило не сработает.
     if cx
@@ -534,7 +535,7 @@ mod tests {
     fn validation() {
         // Состав ролей объявляет проект — тест плагина заводит свой минимальный.
         use airegistry_kernel::authz::{RoleDef, RoleModel};
-        airegistry_kernel::authz::set_model(RoleModel {
+        let model = RoleModel {
             roles: vec![
                 RoleDef {
                     id: "guest",
@@ -567,14 +568,14 @@ mod tests {
             ],
             anonymous: "guest",
             default: "reader",
-        });
+        };
         assert_eq!(norm_username(" E.Sokolova ").unwrap(), "e.sokolova");
         assert!(norm_username("bad user!").is_err());
         assert!(norm_username("").is_err());
-        assert_eq!(valid_role("author").unwrap(), "author");
-        assert_eq!(valid_role("Admin").unwrap(), "admin");
-        assert!(valid_role("guest").is_err()); // гость не назначается
-        assert!(valid_role("whatever").is_err());
+        assert_eq!(valid_role(Some(&model), "author").unwrap(), "author");
+        assert_eq!(valid_role(Some(&model), "Admin").unwrap(), "admin");
+        assert!(valid_role(Some(&model), "guest").is_err()); // гость не назначается
+        assert!(valid_role(Some(&model), "whatever").is_err());
         assert!(check_password("1234567").is_err());
         assert!(check_password("12345678").is_ok());
     }
