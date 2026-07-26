@@ -11,6 +11,7 @@
 //! ронять уже выданные сессии и всё приложение.
 pub mod dto;
 pub mod handlers;
+mod jwt;
 pub mod oidc;
 pub mod openapi;
 pub mod pg;
@@ -49,7 +50,7 @@ pub struct AuthCtx {
     /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
     /// токена. Служба, а не глобал: два приложения с разными секретами делили
     /// первый, и сессия одного проходила в другом.
-    pub session: Arc<airegistry_kernel::session::Session>,
+    pub session: Arc<dyn airegistry_kernel::session::Session>,
     /// Состояние приложения: вход обращается к швам платформы (перенос
     /// авторства при смене логина, наличие объектов для экрана настройки) —
     /// они службы реестра, а не глобальные провайдеры.
@@ -66,7 +67,7 @@ impl FromRef<AppState> for AuthCtx {
             grants: p.require::<dyn OidcGrantRepo>(),
             notifications: p.require::<dyn NotificationRepo>(),
             settings: p.require::<dyn SettingsRepo>(),
-            session: p.require::<airegistry_kernel::session::Session>(),
+            session: p.require::<dyn airegistry_kernel::session::Session>(),
             platform: p.clone(),
         }
     }
@@ -123,7 +124,7 @@ impl Plugin for AuthPlugin {
             database: i.database,
             strong_auth_secret: crate::handlers::strong_secret(
                 platform
-                    .get::<airegistry_kernel::session::Session>()
+                    .get::<dyn airegistry_kernel::session::Session>()
                     .as_deref(),
             ),
             oidc: settings.oidc_configured(),
@@ -157,7 +158,7 @@ impl Plugin for AuthPlugin {
                 .get::<airegistry_kernel::authz::RoleModel>()
                 .as_deref(),
         )?;
-        platform.provide::<airegistry_kernel::session::Session>(std::sync::Arc::new(session));
+        platform.provide::<dyn airegistry_kernel::session::Session>(std::sync::Arc::new(session));
         pg::provide(storage, platform);
         // Справочник людей платформы закрывает плагин учёток: встроенные
         // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в

@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 // Сессионное ядро (cookie-имя + декод токена) переехало в kernel::session;
 // реэкспорт под прежними путями (`crate::handlers::{COOKIE, decode_token}`).
+use crate::jwt::JwtSession;
 pub use airegistry_kernel::session::{COOKIE, Session};
 
 struct Account {
@@ -93,7 +94,7 @@ fn demo_accounts(default_role: &str) -> Vec<Account> {
 pub fn init_from_env(
     install: airegistry_kernel::platform::Install,
     model: Option<&airegistry_kernel::authz::RoleModel>,
-) -> anyhow::Result<Session> {
+) -> anyhow::Result<JwtSession> {
     use airegistry_kernel::config::{flag, secret_var, str_var};
 
     let prod = install.prod_mode;
@@ -123,7 +124,7 @@ pub fn init_from_env(
         flag("COOKIE_SECURE"),
         model.map(|m| m.default).unwrap_or("reader"),
     );
-    Ok(Session::new(secret))
+    Ok(JwtSession::new(secret))
 }
 
 /// Секрет для разработки. Экран первичной настройки проверяет, что в проде
@@ -139,7 +140,7 @@ pub fn has_bootstrap_admin() -> bool {
 }
 
 /// Используется ли сильный секрет сессий (не дефолт разработки).
-pub fn strong_secret(session: Option<&Session>) -> bool {
+pub fn strong_secret(session: Option<&dyn Session>) -> bool {
     session.is_some_and(|s| !s.is_dev_secret(DEV_SECRET))
 }
 
@@ -190,7 +191,7 @@ struct Claims {
 
 /// Куки нашей сессии (JWT) для произвольной личности. Используется и локальным
 /// входом, и OIDC-колбэком (после маппинга claims Keycloak → `AuthUser`).
-pub fn session_cookie(session: &Session, sub: &str, name: &str, role: Role) -> Cookie<'static> {
+pub fn session_cookie(session: &dyn Session, sub: &str, name: &str, role: Role) -> Cookie<'static> {
     Cookie::build((COOKIE, session.encode(sub, name, role)))
         .path("/")
         .http_only(true)
@@ -417,7 +418,7 @@ pub async fn login(
         && t.enabled
     {
         return Ok((
-            jar.add(pre2fa_cookie(&cx.session, &username)),
+            jar.add(pre2fa_cookie(cx.session.as_ref(), &username)),
             Json(LoginResponse {
                 user: None,
                 two_factor_required: true,
@@ -438,7 +439,7 @@ pub async fn login(
             os,
         })
         .await;
-    let cookie = session_cookie(&cx.session, &username, &name, role.clone());
+    let cookie = session_cookie(cx.session.as_ref(), &username, &name, role.clone());
     Ok((
         jar.add(cookie),
         Json(LoginResponse {
@@ -453,7 +454,7 @@ const PRE2FA_COOKIE: &str = "pre2fa";
 const PRE2FA_ROLE: &str = "__pre2fa__"; // маркер: токен только для шага 2FA, не сессия
 
 /// Короткоживущая (5 мин) cookie после успешного пароля, но до второго фактора.
-fn pre2fa_cookie(session: &Session, sub: &str) -> Cookie<'static> {
+fn pre2fa_cookie(session: &dyn Session, sub: &str) -> Cookie<'static> {
     let claims = Claims {
         sub: sub.to_string(),
         name: String::new(),
@@ -475,7 +476,7 @@ fn pre2fa_cookie(session: &Session, sub: &str) -> Cookie<'static> {
 }
 
 /// Достать логин из pre2fa-cookie (валидная подпись + маркер + не истёк).
-fn decode_pre2fa(session: &Session, jar: &CookieJar) -> Option<String> {
+fn decode_pre2fa(session: &dyn Session, jar: &CookieJar) -> Option<String> {
     let token = jar.get(PRE2FA_COOKIE)?.value().to_string();
     let data = decode::<Claims>(
         &token,
@@ -645,7 +646,7 @@ pub async fn login_totp(
     headers: HeaderMap,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<(CookieJar, Json<LoginResponse>)> {
-    let Some(username) = decode_pre2fa(&cx.session, &jar) else {
+    let Some(username) = decode_pre2fa(cx.session.as_ref(), &jar) else {
         return Err(AppError::Unauthorized);
     };
     let (ip, ua, browser, os) = client_meta(&headers);
@@ -680,7 +681,12 @@ pub async fn login_totp(
     };
     let jar = jar
         .remove(Cookie::build(PRE2FA_COOKIE).path("/").build())
-        .add(session_cookie(&cx.session, &username, &name, role.clone()));
+        .add(session_cookie(
+            cx.session.as_ref(),
+            &username,
+            &name,
+            role.clone(),
+        ));
     Ok((
         jar,
         Json(LoginResponse {
@@ -772,7 +778,7 @@ pub async fn register(
         .await;
     match created {
         Ok(_) => {
-            let cookie = session_cookie(&cx.session, &username, &name, role.clone());
+            let cookie = session_cookie(cx.session.as_ref(), &username, &name, role.clone());
             Ok((jar.add(cookie), Json(info(&username, &name, role))))
         }
         Err(e) => {
