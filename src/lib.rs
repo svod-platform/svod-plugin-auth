@@ -101,6 +101,7 @@ impl Plugin for AuthPlugin {
                 <dyn airegistry_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
             provides: &[],
+            features: &[],
         }
     }
 
