@@ -1,6 +1,8 @@
 [package]
 name = "airegistry-plugin-auth"
-version = "0.1.30"
+version = "0.1.0"
+# Версионируется независимо от продукта: совместимость с ядром и другими
+# плагинами объявлена в паспорте (`PluginManifest`) и проверяется на старте.
 edition = "2024"
 
 # Плагин «Аутентификация» — СПОСОБЫ получить сессию и управление учётками:
@@ -11,9 +13,9 @@ edition = "2024"
 # остаётся в ЯДРЕ — её дёргает каждый хендлер каталога и любого другого плагина,
 # и она обязана работать независимо от того, включён этот плагин или нет.
 [dependencies]
-airegistry-kernel = { path = "../../kernel" }
+airegistry-kernel = { path = "../../kernel", version = "0.1" }
 # Оповещение админов о заявке на регистрацию — тип и порт уведомлений.
-airegistry-plugin-notifications = { path = "../notifications" }
+airegistry-plugin-notifications = { path = "../notifications", version = "0.1" }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 serde = { version = "1", features = ["derive"] }

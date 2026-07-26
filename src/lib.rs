@@ -22,7 +22,7 @@ pub mod user_admin;
 use axum::routing::{delete, get, post};
 
 use airegistry_kernel::AppState;
-use airegistry_kernel::plugin::{Plugin, PluginManifest};
+use airegistry_kernel::plugin::{Plugin, PluginDep, PluginManifest};
 
 use std::sync::Arc;
 
@@ -78,8 +78,13 @@ impl Plugin for AuthPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "auth",
+            version: env!("CARGO_PKG_VERSION"),
+            kernel: ">=0.1, <0.2",
             name: "Аутентификация и учётные записи",
-            deps: &["notifications"],
+            deps: &[PluginDep {
+                id: "notifications",
+                version: ">=0.1, <0.2",
+            }],
             default_enabled: true,
             requires: &[
                 USER_REPO,
