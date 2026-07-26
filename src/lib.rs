@@ -123,14 +123,38 @@ impl Plugin for AuthPlugin {
 
     fn configure(&self, settings: &airegistry_kernel::domain::settings::Settings) {
         self.apply(settings);
+        // Состояние первичной настройки (экран First Setup) собирает сам вход:
+        // это его экран. Раньше десять флагов для него заполняла оболочка —
+        // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
+        let i = airegistry_kernel::platform::install();
+        let admin_access =
+            settings.oidc_configured() || crate::handlers::has_bootstrap_admin() || i.demo_data;
+        crate::setup::init(crate::setup::SetupFlags {
+            database: i.database,
+            strong_auth_secret: crate::handlers::strong_secret(),
+            oidc: settings.oidc_configured(),
+            demo_data: i.demo_data,
+            cors_locked: i.cors_locked,
+            prod_mode: i.prod_mode,
+            admin_access,
+            mdm: settings.mdm_configured(),
+            esb: settings.esb_configured(),
+            local_login: crate::handlers::local_login_enabled(),
+        });
+        if !crate::handlers::local_login_enabled() && !settings.oidc_configured() {
+            tracing::warn!("DISABLE_LOCAL_LOGIN set but OIDC is off — no login method available!");
+        }
     }
 
     /// Свои таблицы учёток — свои реализации портов.
+    /// Свои переменные окружения плагин читает сам (секрет сессий, стартовый
+    /// админ, режимы входа) — вместе со своими таблицами.
     async fn provide_ports(
         &self,
         storage: &airegistry_kernel::storage::Storage,
         platform: &mut airegistry_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
+        crate::handlers::init_from_env()?;
         pg::provide(storage, platform);
         Ok(())
     }

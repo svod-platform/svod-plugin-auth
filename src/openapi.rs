@@ -6,6 +6,12 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
+    // Раздел спеки описывает тот, чьи это маршруты: хост не должен знать
+    // названия чужих разделов.
+    tags(
+        (name = "auth", description = "Аутентификация и профиль"),
+        (name = "setup", description = "Первичная настройка (First Setup, админ)"),
+    ),
     paths(
         crate::handlers::login,
         crate::handlers::login_totp,

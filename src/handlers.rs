@@ -82,6 +82,68 @@ fn demo_accounts() -> Vec<Account> {
 ///
 /// В проде с OIDC локальных аккаунтов может не быть вовсе — вход через Keycloak,
 /// роль admin приходит из realm-роли.
+/// Прочитать СВОИ переменные окружения и подняться.
+///
+/// Раньше их разбирала оболочка и передавала сюда пятью аргументами — то есть
+/// хост знал, что нужно входу, и добавление ручки требовало правки общей
+/// структуры конфигурации. Теперь плагин читает своё сам.
+///
+/// - `AUTH_SECRET` — секрет подписи сессий (в проде обязателен: с дефолтным
+///   значением JWT подделывается тривиально);
+/// - `BOOTSTRAP_ADMIN_USER`/`BOOTSTRAP_ADMIN_PASSWORD` — стартовый админ для
+///   прода без ЕЛК;
+/// - `DISABLE_LOCAL_LOGIN` — оставить только вход через ЕЛК;
+/// - `COOKIE_SECURE` — флаг `Secure` у cookie сессии (только за HTTPS).
+pub fn init_from_env() -> anyhow::Result<()> {
+    use airegistry_kernel::config::{flag, secret_var, str_var};
+
+    let prod = airegistry_kernel::platform::prod_mode();
+    let secret = match secret_var("AUTH_SECRET").filter(|s| !s.trim().is_empty()) {
+        Some(s) => s,
+        None if prod => anyhow::bail!(
+            "AUTH_SECRET must be set to a strong secret in production \
+             (PROD_MODE=true); refusing to start with the dev default"
+        ),
+        None => DEV_SECRET.to_string(),
+    };
+    let bootstrap_admin = match (
+        str_var("BOOTSTRAP_ADMIN_USER"),
+        secret_var("BOOTSTRAP_ADMIN_PASSWORD"),
+    ) {
+        (Some(u), Some(p)) => Some((u, p)),
+        _ => None,
+    };
+    HAS_BOOTSTRAP_ADMIN.store(
+        bootstrap_admin.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    init(
+        secret,
+        airegistry_kernel::platform::demo_data(),
+        bootstrap_admin,
+        !flag("DISABLE_LOCAL_LOGIN"),
+        flag("COOKIE_SECURE"),
+    );
+    Ok(())
+}
+
+/// Секрет для разработки. Экран первичной настройки проверяет, что в проде
+/// используется не он.
+pub const DEV_SECRET: &str = "dev-insecure-secret-change-me";
+
+/// Задан ли стартовый администратор (нужно экрану первичной настройки).
+static HAS_BOOTSTRAP_ADMIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn has_bootstrap_admin() -> bool {
+    HAS_BOOTSTRAP_ADMIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Используется ли сильный секрет сессий (не дефолт разработки).
+pub fn strong_secret() -> bool {
+    !airegistry_kernel::session::is_dev_secret(DEV_SECRET)
+}
+
 pub fn init(
     secret: String,
     seed_demo: bool,
