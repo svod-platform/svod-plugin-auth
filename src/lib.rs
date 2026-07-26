@@ -48,6 +48,14 @@ pub struct AuthCtx {
     pub notifications: Arc<dyn NotificationRepo>,
     /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
     pub settings: Arc<dyn SettingsRepo>,
+    /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
+    /// токена. Служба, а не глобал: два приложения с разными секретами делили
+    /// первый, и сессия одного проходила в другом.
+    pub session: Arc<airegistry_kernel::session::Session>,
+    /// Состояние приложения: вход обращается к швам платформы (перенос
+    /// авторства при смене логина, наличие объектов для экрана настройки) —
+    /// они службы реестра, а не глобальные провайдеры.
+    pub platform: AppState,
 }
 
 impl FromRef<AppState> for AuthCtx {
@@ -60,6 +68,8 @@ impl FromRef<AppState> for AuthCtx {
             grants: p.require::<dyn OidcGrantRepo>(),
             notifications: p.require::<dyn NotificationRepo>(),
             settings: p.require::<dyn SettingsRepo>(),
+            session: p.require::<airegistry_kernel::session::Session>(),
+            platform: p.clone(),
         }
     }
 }
@@ -99,33 +109,6 @@ impl Plugin for AuthPlugin {
         }
     }
 
-    fn wire(&self, platform: &AppState) {
-        // Справочник людей платформы закрывает плагин учёток: встроенные аккаунты
-        // ∪ активные локальные пользователи из БД. Хост об этом знать не должен.
-        let users = platform.require::<dyn store::UserRepo>();
-        airegistry_kernel::directory::set_provider(Box::new(move || {
-            let users = users.clone();
-            Box::pin(async move {
-                use airegistry_kernel::directory::DirectoryEntry;
-                let mut out = directory_entries();
-                if let Ok(local) = users.list_local_users().await {
-                    out.extend(
-                        local
-                            .into_iter()
-                            .filter(|u| u.active)
-                            .map(|u| DirectoryEntry {
-                                username: u.username,
-                                name: u.name,
-                                email: u.email,
-                                role: u.role,
-                            }),
-                    );
-                }
-                out
-            })
-        }));
-    }
-
     fn configure(
         &self,
         platform: &AppState,
@@ -140,7 +123,11 @@ impl Plugin for AuthPlugin {
             settings.oidc_configured() || crate::handlers::has_bootstrap_admin() || i.demo_data;
         crate::setup::init(crate::setup::SetupFlags {
             database: i.database,
-            strong_auth_secret: crate::handlers::strong_secret(),
+            strong_auth_secret: crate::handlers::strong_secret(
+                platform
+                    .get::<airegistry_kernel::session::Session>()
+                    .as_deref(),
+            ),
             oidc: settings.oidc_configured(),
             demo_data: i.demo_data,
             cors_locked: i.cors_locked,
@@ -163,13 +150,31 @@ impl Plugin for AuthPlugin {
         storage: &airegistry_kernel::storage::Storage,
         platform: &mut airegistry_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
-        crate::handlers::init_from_env(
+        // Механизм сессии — служба приложения: секрет читает плагин входа (он
+        // владеет входом), а разбирает cookie ядро. Раньше секрет лежал в
+        // глобальном `OnceLock`, общем на процесс.
+        let session = crate::handlers::init_from_env(
             platform.install(),
             platform
                 .get::<airegistry_kernel::authz::RoleModel>()
                 .as_deref(),
         )?;
+        platform.provide::<airegistry_kernel::session::Session>(
+            airegistry_kernel::session::SESSION,
+            std::sync::Arc::new(session),
+        );
         pg::provide(storage, platform);
+        // Справочник людей платформы закрывает плагин учёток: встроенные
+        // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
+        // реестр рядом со своими портами — раньше он лежал в глобальном
+        // провайдере, и второе приложение перетирало справочник первого.
+        platform.provide::<dyn airegistry_kernel::directory::Directory>(
+            airegistry_kernel::directory::DIRECTORY,
+            std::sync::Arc::new(AccountsDirectory {
+                users: platform.require::<dyn store::UserRepo>(),
+            }),
+        );
+
         Ok(())
     }
 
@@ -278,5 +283,33 @@ impl AuthPlugin {
         tokio::spawn(async move {
             oidc::init(cfg, secret, auto).await;
         });
+    }
+}
+
+/// Справочник людей поверх учётных записей: встроенные аккаунты ∪ активные
+/// локальные пользователи.
+struct AccountsDirectory {
+    users: std::sync::Arc<dyn store::UserRepo>,
+}
+
+#[async_trait::async_trait]
+impl airegistry_kernel::directory::Directory for AccountsDirectory {
+    async fn entries(&self) -> Vec<airegistry_kernel::directory::DirectoryEntry> {
+        use airegistry_kernel::directory::DirectoryEntry;
+        let mut out = directory_entries();
+        if let Ok(local) = self.users.list_local_users().await {
+            out.extend(
+                local
+                    .into_iter()
+                    .filter(|u| u.active)
+                    .map(|u| DirectoryEntry {
+                        username: u.username,
+                        name: u.name,
+                        email: u.email,
+                        role: u.role,
+                    }),
+            );
+        }
+        out
     }
 }

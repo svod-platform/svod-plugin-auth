@@ -128,7 +128,7 @@ pub async fn status(
     let f = flags()?;
     let completed = is_completed(&cx).await?;
     // Есть ли в реестре объекты — знает владелец объектов, спрашиваем через шов.
-    let registry_empty = airegistry_kernel::suggestions::used_values("object")
+    let registry_empty = airegistry_kernel::suggestions::values(&cx.platform, "object")
         .await
         .is_empty();
     Ok(Json(SetupStatus {
@@ -141,7 +141,7 @@ pub async fn status(
         mdm: f.mdm,
         esb: f.esb,
         local_login_disabled: !f.local_login,
-        link_check: airegistry_kernel::linkcheck::enabled(),
+        link_check: airegistry_kernel::linkcheck::enabled(&cx.platform),
         oidc_auto_redirect: crate::oidc::auto_redirect_enabled(),
         registry_empty,
         production_ready: production_ready(&f),

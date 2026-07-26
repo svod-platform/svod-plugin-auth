@@ -403,7 +403,8 @@ pub async fn callback(
         })
         .await;
     let role = Role::new(lu.role.clone());
-    let session = crate::handlers::session_cookie(&claims.preferred_username, &name, role);
+    let session =
+        crate::handlers::session_cookie(&cx.session, &claims.preferred_username, &name, role);
     // id_token сохраняем для корректного выхода (end-session id_token_hint).
     let id_cookie = Cookie::build((ID_COOKIE, token.id_token))
         .path(ID_PATH)

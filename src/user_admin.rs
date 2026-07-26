@@ -142,7 +142,7 @@ pub async fn create_user(
             created_by: user.sub.clone(),
         })
         .await?;
-    notify_user_changed(&created.username, &user);
+    notify_user_changed(&cx, &created.username, &user);
     Ok((StatusCode::CREATED, Json(view(created))))
 }
 
@@ -189,7 +189,12 @@ pub async fn update_user(
         {
             return Err(AppError::BadRequest("Такой логин уже занят".into()));
         }
-        airegistry_kernel::authorship::reassign(&target.username, &new_username).await;
+        airegistry_kernel::authorship::reassign(
+            &cx.platform,
+            target.username.clone(),
+            new_username.clone(),
+        )
+        .await;
     }
     // Почта: отсутствует — не трогаем; пустая — очищаем; иначе — ставим (в нижнем регистре).
     let email = match &req.email {
@@ -206,18 +211,21 @@ pub async fn update_user(
         .ok_or(AppError::NotFound)?;
     // Live-обновление: админам — перерисовать список, затронутому пользователю
     // (по логину в code) — перечитать /me, если сменили роль/активность.
-    notify_user_changed(&updated.username, &user);
+    notify_user_changed(&cx, &updated.username, &user);
     Ok(Json(view(updated)))
 }
 
 /// Публикует событие «пользователь изменён» в шину live-обновлений.
-fn notify_user_changed(username: &str, actor: &AuthUser) {
-    airegistry_kernel::events::publish(airegistry_kernel::events::Event::admin(
-        "user.changed",
-        username.to_string(),
-        actor.name.clone(),
-        now_str(),
-    ));
+fn notify_user_changed(cx: &AuthCtx, username: &str, actor: &AuthUser) {
+    airegistry_kernel::events::publish(
+        &cx.platform,
+        airegistry_kernel::events::Event::admin(
+            "user.changed",
+            username.to_string(),
+            actor.name.clone(),
+            now_str(),
+        ),
+    );
 }
 
 #[utoipa::path(
@@ -322,7 +330,7 @@ pub async fn delete_user(
     }
     if cx.users.delete_local_user(id).await? {
         if let Some(u) = target {
-            notify_user_changed(&u.username, &user);
+            notify_user_changed(&cx, &u.username, &user);
         }
         Ok(StatusCode::NO_CONTENT)
     } else {
