@@ -15,15 +15,15 @@ use utoipa::ToSchema;
 use crate::dto::{ForgotPasswordRequest, RegisterInfo, RegisterRequest};
 use crate::store::{LocalUserNew, LoginEventNew};
 use crate::user_admin::{check_password, norm_username};
-use airegistry_kernel::domain::access::Role;
-use airegistry_kernel::error::{ApiResult, AppError};
-use airegistry_kernel::session::CurrentUser;
 use sha2::{Digest, Sha256};
+use svod_kernel::domain::access::Role;
+use svod_kernel::error::{ApiResult, AppError};
+use svod_kernel::session::CurrentUser;
 
 // Сессионное ядро (cookie-имя + декод токена) переехало в kernel::session;
 // реэкспорт под прежними путями (`crate::handlers::{COOKIE, decode_token}`).
 use crate::jwt::JwtSession;
-pub use airegistry_kernel::session::{COOKIE, Session};
+pub use svod_kernel::session::{COOKIE, Session};
 
 struct Account {
     username: String,
@@ -92,10 +92,10 @@ fn demo_accounts(default_role: &str) -> Vec<Account> {
 /// - `DISABLE_LOCAL_LOGIN` — оставить только вход через ЕЛК;
 /// - `COOKIE_SECURE` — флаг `Secure` у cookie сессии (только за HTTPS).
 pub fn init_from_env(
-    install: airegistry_kernel::platform::Install,
-    model: Option<&airegistry_kernel::authz::RoleModel>,
+    install: svod_kernel::platform::Install,
+    model: Option<&svod_kernel::authz::RoleModel>,
 ) -> anyhow::Result<JwtSession> {
-    use airegistry_kernel::config::{flag, secret_var, str_var};
+    use svod_kernel::config::{flag, secret_var, str_var};
 
     let prod = install.prod_mode;
     let secret = match secret_var("AUTH_SECRET").filter(|s| !s.trim().is_empty()) {
@@ -265,11 +265,11 @@ fn info(user_sub: &str, name: &str, role: Role) -> UserInfo {
 /// Справочник пользователей (без секретов) — для выбора владельца и т.п.
 /// Справочник учёток в минимальном виде ядра (логин + имя) — регистрируется в
 /// `app::build_app` как источник `kernel::directory` для плагинов каталога.
-pub fn directory_entries() -> Vec<airegistry_kernel::directory::DirectoryEntry> {
+pub fn directory_entries() -> Vec<svod_kernel::directory::DirectoryEntry> {
     auth_state()
         .accounts
         .iter()
-        .map(|a| airegistry_kernel::directory::DirectoryEntry {
+        .map(|a| svod_kernel::directory::DirectoryEntry {
             username: a.username.clone(),
             name: a.name.clone(),
             email: Some(a.email.clone()).filter(|e| !e.trim().is_empty()),
@@ -816,7 +816,7 @@ pub async fn forgot_password(
         // (в интерфейсе, письмом) — дело плагина уведомлений. Раньше вход сам
         // собирал список администраторов и писал строки в его хранилище, то
         // есть зависел от него компиляцией.
-        let mut ev = airegistry_kernel::events::Event::admin(
+        let mut ev = svod_kernel::events::Event::admin(
             "auth",
             "password_reset_request".into(),
             who.clone(),
@@ -824,8 +824,8 @@ pub async fn forgot_password(
         );
         ev.message = format!("Запрос на сброс пароля: {who}");
         ev.audience_roles = vec!["admin".into()];
-        airegistry_kernel::events::notify(&cx.platform, &ev, "").await;
-        airegistry_kernel::events::publish(&cx.platform, ev);
+        svod_kernel::events::notify(&cx.platform, &ev, "").await;
+        svod_kernel::events::publish(&cx.platform, ev);
         tracing::info!(
             "password reset request for {email} (matched local user: {})",
             matched.is_some()

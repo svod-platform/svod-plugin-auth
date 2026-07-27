@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use airegistry_kernel::error::ApiResult;
+use svod_kernel::error::ApiResult;
 
 /// Одноразовая ссылка регистрации локального пользователя.
 #[derive(Debug, Clone)]
@@ -225,12 +225,12 @@ pub trait OidcGrantRepo: Send + Sync {
     async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool>;
 }
 
-airegistry_kernel::port!(dyn UserRepo, "UserRepo");
+svod_kernel::port!(dyn UserRepo, "UserRepo");
 
-airegistry_kernel::port!(dyn LoginEventRepo, "LoginEventRepo");
+svod_kernel::port!(dyn LoginEventRepo, "LoginEventRepo");
 
-airegistry_kernel::port!(dyn TotpRepo, "TotpRepo");
+svod_kernel::port!(dyn TotpRepo, "TotpRepo");
 
-airegistry_kernel::port!(dyn RegistrationRepo, "RegistrationRepo");
+svod_kernel::port!(dyn RegistrationRepo, "RegistrationRepo");
 
-airegistry_kernel::port!(dyn OidcGrantRepo, "OidcGrantRepo");
+svod_kernel::port!(dyn OidcGrantRepo, "OidcGrantRepo");

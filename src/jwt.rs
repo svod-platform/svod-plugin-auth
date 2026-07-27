@@ -6,7 +6,7 @@
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
-use airegistry_kernel::domain::access::{AuthUser, Role};
+use svod_kernel::domain::access::{AuthUser, Role};
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
@@ -60,7 +60,7 @@ impl JwtSession {
     pub fn decode(
         &self,
         token: &str,
-        model: Option<std::sync::Arc<airegistry_kernel::authz::RoleModel>>,
+        model: Option<std::sync::Arc<svod_kernel::authz::RoleModel>>,
     ) -> Option<AuthUser> {
         let data = decode::<Claims>(
             token,
@@ -78,7 +78,7 @@ impl JwtSession {
 }
 
 #[async_trait::async_trait]
-impl airegistry_kernel::session::Session for JwtSession {
+impl svod_kernel::session::Session for JwtSession {
     fn encode(&self, sub: &str, name: &str, role: Role) -> String {
         JwtSession::encode(self, sub, name, role)
     }
@@ -86,7 +86,7 @@ impl airegistry_kernel::session::Session for JwtSession {
     fn decode(
         &self,
         token: &str,
-        model: Option<std::sync::Arc<airegistry_kernel::authz::RoleModel>>,
+        model: Option<std::sync::Arc<svod_kernel::authz::RoleModel>>,
     ) -> Option<AuthUser> {
         JwtSession::decode(self, token, model)
     }

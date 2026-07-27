@@ -31,7 +31,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use airegistry_kernel::domain::access::Role;
+use svod_kernel::domain::access::Role;
 
 const TX_COOKIE: &str = "oidc_tx";
 const TX_PATH: &str = "/api/v1/auth/oidc";

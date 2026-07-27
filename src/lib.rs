@@ -5,7 +5,7 @@
 //! мастер первичной настройки.
 //!
 //! **Что НЕ здесь и почему.** Проверка сессии — экстрактор `CurrentUser` и разбор
-//! JWT-cookie — живёт в ЯДРЕ (`airegistry_kernel::session`). Её дёргает каждый
+//! JWT-cookie — живёт в ЯДРЕ (`svod_kernel::session`). Её дёргает каждый
 //! хендлер каталога и любого другого плагина, поэтому она обязана работать
 //! независимо от включённости этого плагина: выключение «способов войти» не должно
 //! ронять уже выданные сессии и всё приложение.
@@ -21,18 +21,18 @@ pub mod store;
 pub mod totp;
 pub mod user_admin;
 
-use airegistry_kernel::platform::Port;
 use axum::routing::{delete, get, post};
+use svod_kernel::platform::Port;
 
-use airegistry_kernel::AppState;
-use airegistry_kernel::plugin::{Plugin, PluginManifest};
+use svod_kernel::AppState;
+use svod_kernel::plugin::{Plugin, PluginManifest};
 
 use std::sync::Arc;
 
 use axum::extract::FromRef;
 
 use crate::store::{LoginEventRepo, OidcGrantRepo, RegistrationRepo, TotpRepo, UserRepo};
-use airegistry_kernel::domain::repository::SettingsRepo;
+use svod_kernel::domain::repository::SettingsRepo;
 
 /// Контекст плагина: только СВОИ порты, а не «всё хранилище».
 /// Собирается из реестра служб один раз; хендлеры получают его через `FromRef`.
@@ -48,7 +48,7 @@ pub struct AuthCtx {
     /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
     /// токена. Служба, а не глобал: два приложения с разными секретами делили
     /// первый, и сессия одного проходила в другом.
-    pub session: Arc<dyn airegistry_kernel::session::Session>,
+    pub session: Arc<dyn svod_kernel::session::Session>,
     /// Состояние приложения: вход обращается к швам платформы (перенос
     /// авторства при смене логина, наличие объектов для экрана настройки) —
     /// они службы реестра, а не глобальные провайдеры.
@@ -64,7 +64,7 @@ impl FromRef<AppState> for AuthCtx {
             registration: p.require::<dyn RegistrationRepo>(),
             grants: p.require::<dyn OidcGrantRepo>(),
             settings: p.require::<dyn SettingsRepo>(),
-            session: p.require::<dyn airegistry_kernel::session::Session>(),
+            session: p.require::<dyn svod_kernel::session::Session>(),
             platform: p.clone(),
         }
     }
@@ -98,18 +98,14 @@ impl Plugin for AuthPlugin {
                 <dyn store::TotpRepo as Port>::NAME,
                 <dyn store::RegistrationRepo as Port>::NAME,
                 <dyn store::OidcGrantRepo as Port>::NAME,
-                <dyn airegistry_kernel::domain::repository::SettingsRepo as Port>::NAME,
+                <dyn svod_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
             provides: &[],
             features: &[],
         }
     }
 
-    fn configure(
-        &self,
-        platform: &AppState,
-        settings: &airegistry_kernel::domain::settings::Settings,
-    ) {
+    fn configure(&self, platform: &AppState, settings: &svod_kernel::domain::settings::Settings) {
         self.apply(settings);
         // Состояние первичной настройки (экран First Setup) собирает сам вход:
         // это его экран. Раньше десять флагов для него заполняла оболочка —
@@ -121,7 +117,7 @@ impl Plugin for AuthPlugin {
             database: i.database,
             strong_auth_secret: crate::handlers::strong_secret(
                 platform
-                    .get::<dyn airegistry_kernel::session::Session>()
+                    .get::<dyn svod_kernel::session::Session>()
                     .as_deref(),
             ),
             oidc: settings.oidc_configured(),
@@ -143,25 +139,23 @@ impl Plugin for AuthPlugin {
     /// админ, режимы входа) — вместе со своими таблицами.
     async fn provide_ports(
         &self,
-        storage: &airegistry_kernel::storage::Storage,
-        platform: &mut airegistry_kernel::platform::Platform,
+        storage: &svod_kernel::storage::Storage,
+        platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
         // Механизм сессии — служба приложения: секрет читает плагин входа (он
         // владеет входом), а разбирает cookie ядро. Раньше секрет лежал в
         // глобальном `OnceLock`, общем на процесс.
         let session = crate::handlers::init_from_env(
             platform.install(),
-            platform
-                .get::<airegistry_kernel::authz::RoleModel>()
-                .as_deref(),
+            platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
         )?;
-        platform.provide::<dyn airegistry_kernel::session::Session>(std::sync::Arc::new(session));
+        platform.provide::<dyn svod_kernel::session::Session>(std::sync::Arc::new(session));
         pg::provide(storage, platform);
         // Справочник людей платформы закрывает плагин учёток: встроенные
         // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
         // реестр рядом со своими портами — раньше он лежал в глобальном
         // провайдере, и второе приложение перетирало справочник первого.
-        platform.provide::<dyn airegistry_kernel::directory::Directory>(std::sync::Arc::new(
+        platform.provide::<dyn svod_kernel::directory::Directory>(std::sync::Arc::new(
             AccountsDirectory {
                 users: platform.require::<dyn store::UserRepo>(),
             },
@@ -175,7 +169,7 @@ impl Plugin for AuthPlugin {
     }
 
     /// Свои таблицы плагин привозит с собой.
-    fn migrations(&self) -> &'static [airegistry_kernel::migrations::Migration] {
+    fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
         schema_sql::MIGRATIONS
     }
 
@@ -237,7 +231,7 @@ impl Plugin for AuthPlugin {
 
 /// Конфиг OIDC-клиента из эффективных настроек. None — issuer не задан.
 /// Строится ЗДЕСЬ: форму настроек ЕЛК знает плагин входа, а не оболочка.
-pub fn oidc_config(s: &airegistry_kernel::domain::settings::Settings) -> Option<OidcConfig> {
+pub fn oidc_config(s: &svod_kernel::domain::settings::Settings) -> Option<OidcConfig> {
     if !s.oidc_configured() {
         return None;
     }
@@ -271,7 +265,7 @@ impl AuthPlugin {
     /// Применить настройки: пересобрать клиента ЕЛК. Секрет подписи и признак
     /// авто-перехода приходят из окружения — они относятся к запуску, а не к
     /// редактируемым настройкам.
-    fn apply(&self, s: &airegistry_kernel::domain::settings::Settings) {
+    fn apply(&self, s: &svod_kernel::domain::settings::Settings) {
         let cfg = oidc_config(s);
         let secret = std::env::var("AUTH_SECRET").unwrap_or_default();
         let auto = std::env::var("DISABLE_OIDC_AUTO_REDIRECT")
@@ -290,9 +284,9 @@ struct AccountsDirectory {
 }
 
 #[async_trait::async_trait]
-impl airegistry_kernel::directory::Directory for AccountsDirectory {
-    async fn entries(&self) -> Vec<airegistry_kernel::directory::DirectoryEntry> {
-        use airegistry_kernel::directory::DirectoryEntry;
+impl svod_kernel::directory::Directory for AccountsDirectory {
+    async fn entries(&self) -> Vec<svod_kernel::directory::DirectoryEntry> {
+        use svod_kernel::directory::DirectoryEntry;
         let mut out = directory_entries();
         if let Ok(local) = self.users.list_local_users().await {
             out.extend(

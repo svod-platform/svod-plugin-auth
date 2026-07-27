@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use axum::{Json, extract::State};
 use serde::Serialize;
 
-use airegistry_kernel::error::{ApiResult, AppError};
-use airegistry_kernel::session::CurrentUser;
+use svod_kernel::error::{ApiResult, AppError};
+use svod_kernel::session::CurrentUser;
 
 /// Ключ персистентного флага «настройка завершена» в хранилище настроек.
 const COMPLETED_KEY: &str = "setup.completed";
@@ -122,13 +122,13 @@ pub async fn status(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupStatus>> {
-    if !user.can(airegistry_kernel::authz::caps::ADMIN) {
+    if !user.can(svod_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     let f = flags()?;
     let completed = is_completed(&cx).await?;
     // Есть ли в реестре объекты — знает владелец объектов, спрашиваем через шов.
-    let registry_empty = airegistry_kernel::suggestions::values(&cx.platform, "object")
+    let registry_empty = svod_kernel::suggestions::values(&cx.platform, "object")
         .await
         .is_empty();
     Ok(Json(SetupStatus {
@@ -141,7 +141,7 @@ pub async fn status(
         mdm: f.mdm,
         esb: f.esb,
         local_login_disabled: !f.local_login,
-        link_check: airegistry_kernel::linkcheck::enabled(&cx.platform),
+        link_check: svod_kernel::linkcheck::enabled(&cx.platform),
         oidc_auto_redirect: crate::oidc::auto_redirect_enabled(),
         registry_empty,
         production_ready: production_ready(&f),
@@ -161,7 +161,7 @@ pub async fn complete(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupState>> {
-    if !user.can(airegistry_kernel::authz::caps::ADMIN) {
+    if !user.can(svod_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     let f = flags()?;

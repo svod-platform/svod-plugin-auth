@@ -25,15 +25,15 @@ use crate::store::{
     LocalUser, LocalUserNew, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
     RegistrationTokenNew,
 };
-use airegistry_kernel::domain::access::AuthUser;
-use airegistry_kernel::error::{ApiResult, AppError};
-use airegistry_kernel::session::CurrentUser;
+use svod_kernel::domain::access::AuthUser;
+use svod_kernel::error::{ApiResult, AppError};
+use svod_kernel::session::CurrentUser;
 
 fn require_admin(user: &AuthUser) -> ApiResult<()> {
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    if !user.can(airegistry_kernel::authz::caps::ADMIN) {
+    if !user.can(svod_kernel::authz::caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
     Ok(())
@@ -54,10 +54,7 @@ fn view(u: LocalUser) -> LocalUserView {
 }
 
 /// Валидная назначаемая роль (не гость) → машинный ключ.
-pub fn valid_role(
-    model: Option<&airegistry_kernel::authz::RoleModel>,
-    s: &str,
-) -> ApiResult<String> {
+pub fn valid_role(model: Option<&svod_kernel::authz::RoleModel>, s: &str) -> ApiResult<String> {
     // Состав ролей объявляет проект — сверяем с ЕГО моделью, а не с перечислением.
     // Модель приходит из реестра служб приложения (раньше — из глобала).
     // Регистр не важен (как и раньше при разборе перечисления).
@@ -189,7 +186,7 @@ pub async fn update_user(
         {
             return Err(AppError::BadRequest("Такой логин уже занят".into()));
         }
-        airegistry_kernel::authorship::reassign(
+        svod_kernel::authorship::reassign(
             &cx.platform,
             target.username.clone(),
             new_username.clone(),
@@ -217,9 +214,9 @@ pub async fn update_user(
 
 /// Публикует событие «пользователь изменён» в шину live-обновлений.
 fn notify_user_changed(cx: &AuthCtx, username: &str, actor: &AuthUser) {
-    airegistry_kernel::events::publish(
+    svod_kernel::events::publish(
         &cx.platform,
-        airegistry_kernel::events::Event::admin(
+        svod_kernel::events::Event::admin(
             "user.changed",
             username.to_string(),
             actor.name.clone(),
@@ -542,7 +539,7 @@ mod tests {
     #[test]
     fn validation() {
         // Состав ролей объявляет проект — тест плагина заводит свой минимальный.
-        use airegistry_kernel::authz::{RoleDef, RoleModel};
+        use svod_kernel::authz::{RoleDef, RoleModel};
         let model = RoleModel {
             roles: vec![
                 RoleDef {

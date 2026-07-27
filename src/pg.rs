@@ -13,8 +13,8 @@ use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
-use airegistry_kernel::error::{ApiResult, AppError};
-use airegistry_kernel::storage::{PgPool, Storage, internal};
+use svod_kernel::error::{ApiResult, AppError};
+use svod_kernel::storage::{PgPool, Storage, internal};
 
 use crate::store::{
     LocalUser, LocalUserAuth, LocalUserNew, LoginEvent, LoginEventNew, LoginEventRepo,
@@ -1194,14 +1194,14 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
 /// Пять портов закрывает один объект: у них общая область согласованности —
 /// учётка, её второй фактор, её журнал входов и её роль из ЕЛК.
 /// Роль по умолчанию для новых пользователей — из модели ролей приложения.
-fn default_role(platform: &airegistry_kernel::platform::Platform) -> String {
+fn default_role(platform: &svod_kernel::platform::Platform) -> String {
     platform
-        .get::<airegistry_kernel::authz::RoleModel>()
+        .get::<svod_kernel::authz::RoleModel>()
         .map(|m| m.default.to_string())
         .unwrap_or_else(|| "reader".into())
 }
 
-pub fn provide(storage: &Storage, platform: &mut airegistry_kernel::platform::Platform) {
+pub fn provide(storage: &Storage, platform: &mut svod_kernel::platform::Platform) {
     match storage {
         Storage::Postgres(pool) => {
             let s = Arc::new(PgAuth {
