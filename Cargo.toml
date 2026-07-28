@@ -13,7 +13,7 @@ edition = "2024"
 # остаётся в ЯДРЕ — её дёргает каждый хендлер каталога и любого другого плагина,
 # и она обязана работать независимо от того, включён этот плагин или нет.
 [dependencies]
-svod-kernel = { path = "../../kernel", version = "0.1" }
+svod-kernel = { git = "https://github.com/hse-smartmlops/svod-kernel", branch = "main", version = "0.1" }
 # Оповещение админов о заявке на регистрацию — тип и порт уведомлений.
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
