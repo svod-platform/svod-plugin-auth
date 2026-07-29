@@ -294,6 +294,9 @@ impl svod_kernel::directory::Directory for AccountsDirectory {
                     .into_iter()
                     .filter(|u| u.active)
                     .map(|u| DirectoryEntry {
+                        // Стабильный uid локальной учётки = её id (совпадает с uid,
+                        // выданным в сессию при локальном входе).
+                        uid: u.id.to_string(),
                         username: u.username,
                         name: u.name,
                         email: u.email,

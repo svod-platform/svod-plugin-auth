@@ -10,6 +10,10 @@ use svod_kernel::domain::access::{AuthUser, Role};
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
+    /// Стабильный идентификатор актора. `serde(default)` — старые токены без
+    /// клейма остаются валидными (фолбэк на `sub` при декоде).
+    #[serde(default)]
+    uid: String,
     sub: String,
     name: String,
     role: String,
@@ -39,9 +43,11 @@ impl JwtSession {
         self.secret == dev
     }
 
-    /// Подписать сессионный токен для личности.
-    pub fn encode(&self, sub: &str, name: &str, role: Role) -> String {
+    /// Подписать сессионный токен для личности. `uid` — стабильный идентификатор
+    /// актора, `sub` — логин.
+    pub fn encode(&self, uid: &str, sub: &str, name: &str, role: Role) -> String {
         let claims = Claims {
+            uid: uid.to_string(),
             sub: sub.to_string(),
             name: name.to_string(),
             role: role.key().to_string(),
@@ -68,7 +74,14 @@ impl JwtSession {
             &Validation::default(),
         )
         .ok()?;
+        // Фолбэк для старых токенов без клейма `uid`: считаем актором логин.
+        let uid = if data.claims.uid.is_empty() {
+            data.claims.sub.clone()
+        } else {
+            data.claims.uid
+        };
         Some(AuthUser {
+            uid,
             sub: data.claims.sub,
             name: data.claims.name,
             role: Role::new(data.claims.role),
@@ -79,8 +92,8 @@ impl JwtSession {
 
 #[async_trait::async_trait]
 impl svod_kernel::session::Session for JwtSession {
-    fn encode(&self, sub: &str, name: &str, role: Role) -> String {
-        JwtSession::encode(self, sub, name, role)
+    fn encode(&self, uid: &str, sub: &str, name: &str, role: Role) -> String {
+        JwtSession::encode(self, uid, sub, name, role)
     }
 
     fn decode(

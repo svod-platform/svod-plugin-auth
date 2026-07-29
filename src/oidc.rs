@@ -403,8 +403,13 @@ pub async fn callback(
         })
         .await;
     let role = Role::new(lu.role.clone());
+    // uid актора = наш LocalUser.id — совпадает с тем, что кладёт Directory для
+    // OIDC-юзера (source=oidc), чтобы uid→username резолвился. Логин сессии
+    // (`sub`) остаётся preferred_username, как и прежде — домен пока читает его.
+    let uid = lu.id.to_string();
     let session = crate::handlers::session_cookie(
         cx.session.as_ref(),
+        &uid,
         &claims.preferred_username,
         &name,
         role,

@@ -191,8 +191,14 @@ struct Claims {
 
 /// Куки нашей сессии (JWT) для произвольной личности. Используется и локальным
 /// входом, и OIDC-колбэком (после маппинга claims Keycloak → `AuthUser`).
-pub fn session_cookie(session: &dyn Session, sub: &str, name: &str, role: Role) -> Cookie<'static> {
-    Cookie::build((COOKIE, session.encode(sub, name, role)))
+pub fn session_cookie(
+    session: &dyn Session,
+    uid: &str,
+    sub: &str,
+    name: &str,
+    role: Role,
+) -> Cookie<'static> {
+    Cookie::build((COOKIE, session.encode(uid, sub, name, role)))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -270,6 +276,9 @@ pub fn directory_entries() -> Vec<svod_kernel::directory::DirectoryEntry> {
         .accounts
         .iter()
         .map(|a| svod_kernel::directory::DirectoryEntry {
+            // Встроенные аккаунты (демо/bootstrap) не имеют строки в БД —
+            // стабильный uid для них = логин (совпадает с uid, выданным в сессию).
+            uid: a.username.clone(),
             username: a.username.clone(),
             name: a.name.clone(),
             email: Some(a.email.clone()).filter(|e| !e.trim().is_empty()),
@@ -379,23 +388,30 @@ pub async fn login(
     }
 
     // Проверка личности: сперва встроенные аккаунты (демо / bootstrap-админ), затем БД.
-    let authed: Option<(String, String, Role)> = if let Some(acc) = auth_state()
+    // Кортеж: (uid, username, name, role). uid — стабильный актор: у встроенных
+    // аккаунтов = логин, у локальных из БД = id учётки.
+    let authed: Option<(String, String, String, Role)> = if let Some(acc) = auth_state()
         .accounts
         .iter()
         .find(|a| a.username == ident)
         .filter(|a| password_auth::verify_password(&req.password, &a.password_hash).is_ok())
     {
-        Some((acc.username.clone(), acc.name.clone(), acc.role.clone()))
+        Some((
+            acc.username.clone(),
+            acc.username.clone(),
+            acc.name.clone(),
+            acc.role.clone(),
+        ))
     } else if let Some(u) = cx.users.find_local_user_auth(&ident).await?
         && u.active
         && password_auth::verify_password(&req.password, &u.password_hash).is_ok()
     {
-        Some((u.username, u.name, Role::new(u.role.clone())))
+        Some((u.id.to_string(), u.username, u.name, Role::new(u.role.clone())))
     } else {
         None
     };
 
-    let Some((username, name, role)) = authed else {
+    let Some((uid, username, name, role)) = authed else {
         // Неудача — журналируем под введённым идентификатором.
         let _ = cx
             .logins
@@ -439,7 +455,7 @@ pub async fn login(
             os,
         })
         .await;
-    let cookie = session_cookie(cx.session.as_ref(), &username, &name, role.clone());
+    let cookie = session_cookie(cx.session.as_ref(), &uid, &username, &name, role.clone());
     Ok((
         jar.add(cookie),
         Json(LoginResponse {
@@ -506,17 +522,20 @@ fn hash_recovery(code: &str) -> String {
         .collect()
 }
 
-/// Разрешить (имя, роль) по логину: встроенные аккаунты, затем локальные из БД.
-async fn resolve_identity(cx: &AuthCtx, username: &str) -> Option<(String, Role)> {
+/// Разрешить (uid, имя, роль) по логину: встроенные аккаунты, затем локальные из
+/// БД. `uid` — стабильный актор: у встроенных = логин, у локальных = id учётки.
+async fn resolve_identity(cx: &AuthCtx, username: &str) -> Option<(String, String, Role)> {
     if let Some(acc) = auth_state()
         .accounts
         .iter()
         .find(|a| a.username == username)
     {
-        return Some((acc.name.clone(), acc.role.clone()));
+        return Some((username.to_string(), acc.name.clone(), acc.role.clone()));
     }
     match cx.users.find_local_user_auth(username).await {
-        Ok(Some(u)) if u.active => Some((u.name, Role::new(u.role.clone()))),
+        Ok(Some(u)) if u.active => {
+            Some((u.id.to_string(), u.name, Role::new(u.role.clone())))
+        }
         _ => None,
     }
 }
@@ -676,13 +695,14 @@ pub async fn login_totp(
     if !ok {
         return Err(AppError::Unauthorized);
     }
-    let Some((name, role)) = resolve_identity(&cx, &username).await else {
+    let Some((uid, name, role)) = resolve_identity(&cx, &username).await else {
         return Err(AppError::Unauthorized);
     };
     let jar = jar
         .remove(Cookie::build(PRE2FA_COOKIE).path("/").build())
         .add(session_cookie(
             cx.session.as_ref(),
+            &uid,
             &username,
             &name,
             role.clone(),
@@ -777,8 +797,9 @@ pub async fn register(
         })
         .await;
     match created {
-        Ok(_) => {
-            let cookie = session_cookie(cx.session.as_ref(), &username, &name, role.clone());
+        Ok(u) => {
+            let uid = u.id.to_string();
+            let cookie = session_cookie(cx.session.as_ref(), &uid, &username, &name, role.clone());
             Ok((jar.add(cookie), Json(info(&username, &name, role))))
         }
         Err(e) => {

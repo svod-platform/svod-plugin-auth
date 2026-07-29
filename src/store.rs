@@ -74,6 +74,8 @@ pub struct LocalUser {
 /// Данные для проверки входа локального пользователя (с хэшем пароля).
 #[derive(Debug, Clone)]
 pub struct LocalUserAuth {
+    /// Стабильный id учётки — источник `uid` актора для локального входа.
+    pub id: Uuid,
     pub username: String,
     pub name: String,
     pub role: String,

@@ -291,6 +291,7 @@ impl UserRepo for PgAuth {
         let to_auth = |row: Option<LocalUserRow>| {
             row.and_then(|r| {
                 r.password_hash.map(|h| LocalUserAuth {
+                    id: r.id,
                     username: r.username,
                     name: r.name,
                     role: r.role,
@@ -837,6 +838,7 @@ impl UserRepo for MemAuth {
                     .flatten()
             });
         Ok(found.map(|(u, hash)| LocalUserAuth {
+            id: u.id,
             username: u.username.clone(),
             name: u.name.clone(),
             role: u.role.clone(),
