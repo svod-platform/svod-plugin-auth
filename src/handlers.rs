@@ -219,6 +219,10 @@ pub struct UserInfo {
     pub username: String,
     pub name: String,
     pub role: String,
+    /// Email из справочника (встроенные аккаунты) или БД (локальные) — может
+    /// отсутствовать. Наружу отдаётся только авторизованным (см. me/users).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// Ответ входа: либо пользователь (вход завершён), либо требование второго фактора.
@@ -260,11 +264,12 @@ pub struct TotpEnableResponse {
     pub recovery_codes: Vec<String>,
 }
 
-fn info(user_sub: &str, name: &str, role: Role) -> UserInfo {
+fn info(user_sub: &str, name: &str, role: Role, email: Option<String>) -> UserInfo {
     UserInfo {
         username: user_sub.into(),
         name: name.into(),
         role: role.key().into(),
+        email: email.filter(|e| !e.trim().is_empty()),
     }
 }
 
@@ -291,7 +296,7 @@ pub fn directory() -> Vec<UserInfo> {
     auth_state()
         .accounts
         .iter()
-        .map(|a| info(&a.username, &a.name, a.role.clone()))
+        .map(|a| info(&a.username, &a.name, a.role.clone(), Some(a.email.clone())))
         .collect()
 }
 
@@ -459,7 +464,7 @@ pub async fn login(
     Ok((
         jar.add(cookie),
         Json(LoginResponse {
-            user: Some(info(&username, &name, role)),
+            user: Some(info(&username, &name, role, email_of(&username))),
             two_factor_required: false,
         }),
     ))
@@ -710,7 +715,7 @@ pub async fn login_totp(
     Ok((
         jar,
         Json(LoginResponse {
-            user: Some(info(&username, &name, role)),
+            user: Some(info(&username, &name, role, email_of(&username))),
             two_factor_required: false,
         }),
     ))
@@ -800,7 +805,7 @@ pub async fn register(
         Ok(u) => {
             let uid = u.id.to_string();
             let cookie = session_cookie(cx.session.as_ref(), &uid, &username, &name, role.clone());
-            Ok((jar.add(cookie), Json(info(&username, &name, role))))
+            Ok((jar.add(cookie), Json(info(&username, &name, role, email_of(&username)))))
         }
         Err(e) => {
             // Логин занят / иная ошибка — освобождаем токен, чтобы ссылка не «сгорела».
@@ -860,11 +865,23 @@ pub async fn forgot_password(
     description = "Текущий пользователь сессии (профиль и роль); 401 для гостя.",
     responses((status = 200, body = UserInfo), (status = 401))
 )]
-pub async fn me(CurrentUser(user): CurrentUser) -> ApiResult<Json<UserInfo>> {
+pub async fn me(
+    State(cx): State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<UserInfo>> {
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    Ok(Json(info(&user.sub, &user.name, user.role.clone())))
+    // Email: встроенные аккаунты — из справочника, локальные — из БД по логину.
+    let email = match email_of(&user.sub) {
+        Some(e) => Some(e),
+        None => cx.users.list_local_users().await.ok().and_then(|us| {
+            us.into_iter()
+                .find(|u| u.username == user.sub)
+                .and_then(|u| u.email)
+        }),
+    };
+    Ok(Json(info(&user.sub, &user.name, user.role.clone(), email)))
 }
 
 /// Справочник учёток (для выбора при выдаче персонального доступа и т.п.).
@@ -887,6 +904,7 @@ pub async fn users(
                 username: u.username,
                 name: u.name,
                 role: u.role,
+                email: u.email.filter(|e| !e.trim().is_empty()),
             });
         }
     }
