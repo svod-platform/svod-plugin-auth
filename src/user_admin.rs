@@ -3,9 +3,7 @@
 //! (break-glass, когда ЕЛК недоступен). username = identity (created_by).
 /// Отметка времени для событий админки (тот же формат, что в каталоге).
 fn now_str() -> String {
-    chrono::Local::now()
-        .format("%d.%m.%Y, %H:%M:%S")
-        .to_string()
+    chrono::Local::now().to_rfc3339().to_string()
 }
 
 use crate::AuthCtx;
