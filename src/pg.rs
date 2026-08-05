@@ -5,6 +5,7 @@
 //! проект может опираться только на внешнего провайдера и не иметь локальных
 //! учёток вовсе. Раньше строки и запросы жили в общем репозитории продукта
 //! вместе с двенадцатью чужими портами.
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -499,6 +500,30 @@ impl LoginEventRepo for PgAuth {
         Ok(rows.into_iter().map(LoginEvent::from).collect())
     }
 
+    async fn last_successful_logins(&self) -> ApiResult<HashMap<String, LoginEvent>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        // DISTINCT ON отдаёт первую строку в каждой группе — при такой
+        // сортировке это и есть самый свежий успешный вход. Порядок в
+        // ORDER BY обязан начинаться с поля группировки, иначе Postgres
+        // отвергнет запрос.
+        let rows: Vec<LoginEventRow> = user_login_events::table
+            .filter(user_login_events::success.eq(true))
+            .distinct_on(user_login_events::username)
+            .order((
+                user_login_events::username.asc(),
+                user_login_events::occurred_at.desc(),
+            ))
+            .select(LoginEventRow::as_select())
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows
+            .into_iter()
+            .map(LoginEvent::from)
+            .map(|e| (e.username.clone(), e))
+            .collect())
+    }
+
     async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
         let mut conn = self.pool.get().await.map_err(internal)?;
         let since = chrono::Utc::now() - chrono::Duration::minutes(minutes);
@@ -962,6 +987,26 @@ impl LoginEventRepo for MemAuth {
         v.sort_by_key(|e| std::cmp::Reverse(e.occurred_at));
         v.truncate(limit.max(0) as usize);
         Ok(v)
+    }
+
+    async fn last_successful_logins(&self) -> ApiResult<HashMap<String, LoginEvent>> {
+        let mut out: HashMap<String, LoginEvent> = HashMap::new();
+        for e in self
+            .login_events
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|e| e.success)
+        {
+            out.entry(e.username.clone())
+                .and_modify(|cur| {
+                    if e.occurred_at > cur.occurred_at {
+                        *cur = e.clone();
+                    }
+                })
+                .or_insert_with(|| e.clone());
+        }
+        Ok(out)
     }
 
     async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {

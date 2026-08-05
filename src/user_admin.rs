@@ -20,7 +20,7 @@ use crate::dto::{
     UpdateUserRequest,
 };
 use crate::store::{
-    LocalUser, LocalUserNew, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
+    LocalUser, LocalUserNew, LoginEvent, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
     RegistrationTokenNew,
 };
 use svod_kernel::domain::access::AuthUser;
@@ -38,6 +38,13 @@ fn require_admin(user: &AuthUser) -> ApiResult<()> {
 }
 
 fn view(u: LocalUser) -> LocalUserView {
+    view_with_login(u, None)
+}
+
+/// То же, но с последним успешным входом. Отдельная функция, потому что при
+/// создании и правке пользователя входа ещё/уже нет смысла искать — сведения
+/// нужны только списку.
+fn view_with_login(u: LocalUser, last: Option<&LoginEvent>) -> LocalUserView {
     LocalUserView {
         id: u.id,
         username: u.username,
@@ -48,6 +55,8 @@ fn view(u: LocalUser) -> LocalUserView {
         created_at: u.created_at.to_rfc3339(),
         created_by: u.created_by,
         source: u.source,
+        last_login_at: last.map(|e| e.occurred_at.to_rfc3339()),
+        last_login_method: last.map(|e| e.method.clone()),
     }
 }
 
@@ -100,7 +109,16 @@ pub async fn list_users(
 ) -> ApiResult<Json<Vec<LocalUserView>>> {
     require_admin(&user)?;
     let users = cx.users.list_local_users().await?;
-    Ok(Json(users.into_iter().map(view).collect()))
+    let last = cx.logins.last_successful_logins().await?;
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|u| {
+                let e = last.get(&u.username).cloned();
+                view_with_login(u, e.as_ref())
+            })
+            .collect(),
+    ))
 }
 
 #[utoipa::path(

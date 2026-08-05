@@ -5,6 +5,7 @@
 //! регистрирует хост в реестре служб (`Platform`), плагин достаёт её по типу.
 
 use async_trait::async_trait;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use svod_kernel::error::ApiResult;
@@ -168,6 +169,13 @@ pub trait LoginEventRepo: Send + Sync {
     async fn log_login_event(&self, ev: LoginEventNew) -> ApiResult<()>;
     /// Журнал входов по идентификатору (свежие сначала).
     async fn list_login_events(&self, username: &str, limit: i64) -> ApiResult<Vec<LoginEvent>>;
+    /// Последний УСПЕШНЫЙ вход каждого пользователя: логин → событие.
+    ///
+    /// Одним запросом на весь список: в админке колонка нужна для каждой
+    /// строки, а запрос на строку превратил бы открытие раздела в N+1.
+    /// Неудачные попытки сюда не входят — это «когда человек вошёл», а не
+    /// «когда пытался»; попытки видно в журнале входов.
+    async fn last_successful_logins(&self) -> ApiResult<HashMap<String, LoginEvent>>;
     /// Число неудачных попыток входа за последние `minutes` минут (для антиперебора).
     async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64>;
 }
