@@ -9,6 +9,7 @@
 //! хендлер каталога и любого другого плагина, поэтому она обязана работать
 //! независимо от включённости этого плагина: выключение «способов войти» не должно
 //! ронять уже выданные сессии и всё приложение.
+pub mod api_token;
 pub mod dto;
 pub mod handlers;
 mod jwt;
@@ -31,7 +32,9 @@ use std::sync::Arc;
 
 use axum::extract::FromRef;
 
-use crate::store::{LoginEventRepo, OidcGrantRepo, RegistrationRepo, TotpRepo, UserRepo};
+use crate::store::{
+    ApiTokenRepo, LoginEventRepo, OidcGrantRepo, RegistrationRepo, TotpRepo, UserRepo,
+};
 use svod_kernel::domain::repository::SettingsRepo;
 
 /// Контекст плагина: только СВОИ порты, а не «всё хранилище».
@@ -43,6 +46,7 @@ pub struct AuthCtx {
     pub totp_repo: Arc<dyn TotpRepo>,
     pub registration: Arc<dyn RegistrationRepo>,
     pub grants: Arc<dyn OidcGrantRepo>,
+    pub api_tokens: Arc<dyn ApiTokenRepo>,
     /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
     pub settings: Arc<dyn SettingsRepo>,
     /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
@@ -63,6 +67,7 @@ impl FromRef<AppState> for AuthCtx {
             totp_repo: p.require::<dyn TotpRepo>(),
             registration: p.require::<dyn RegistrationRepo>(),
             grants: p.require::<dyn OidcGrantRepo>(),
+            api_tokens: p.require::<dyn ApiTokenRepo>(),
             settings: p.require::<dyn SettingsRepo>(),
             session: p.require::<dyn svod_kernel::session::Session>(),
             platform: p.clone(),
@@ -151,6 +156,13 @@ impl Plugin for AuthPlugin {
         )?;
         platform.provide::<dyn svod_kernel::session::Session>(std::sync::Arc::new(session));
         pg::provide(storage, platform);
+        // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
+        // `Authorization: Bearer mytask_…`, когда есть эта служба.
+        platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
+            api_token::TokenResolver {
+                repo: platform.require::<dyn store::ApiTokenRepo>(),
+            },
+        ));
         // Справочник людей платформы закрывает плагин учёток: встроенные
         // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
         // реестр рядом со своими портами — раньше он лежал в глобальном
@@ -226,6 +238,9 @@ impl Plugin for AuthPlugin {
             .route("/setup/state", get(setup::state))
             .route("/setup/status", get(setup::status))
             .route("/setup/complete", post(setup::complete))
+            // API-токены (mytask_*) для агентов/интеграций.
+            .route("/tokens", get(api_token::list).post(api_token::create))
+            .route("/tokens/{id}", delete(api_token::revoke))
     }
 }
 

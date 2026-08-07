@@ -45,6 +45,9 @@ use utoipa::OpenApi;
         crate::setup::status,
         crate::setup::state,
         crate::setup::complete,
+        crate::api_token::create,
+        crate::api_token::list,
+        crate::api_token::revoke,
     ),
     components(schemas(
         crate::dto::LocalUserView,
@@ -69,6 +72,9 @@ use utoipa::OpenApi;
         crate::oidc::AuthProviders,
         crate::setup::SetupStatus,
         crate::setup::SetupState,
+        crate::api_token::CreateApiTokenRequest,
+        crate::api_token::ApiTokenView,
+        crate::api_token::CreateApiTokenResponse,
     ))
 )]
 pub struct PluginApi;

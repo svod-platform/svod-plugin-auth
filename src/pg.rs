@@ -846,6 +846,66 @@ impl OidcGrantRepo for PgAuth {
     }
 }
 
+#[async_trait]
+impl ApiTokenRepo for PgAuth {
+    async fn create_api_token(&self, t: ApiTokenNew) -> ApiResult<ApiToken> {
+        let row = ApiTokenInsert {
+            id: Uuid::new_v4(),
+            user_id: t.user_id,
+            username: t.username,
+            owner_name: t.owner_name,
+            name: t.name,
+            role: t.role,
+            token_hash: t.token_hash,
+            expires_at: t.expires_at,
+        };
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let created: ApiTokenRow = diesel::insert_into(api_tokens::table)
+            .values(&row)
+            .returning(ApiTokenRow::as_select())
+            .get_result(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(ApiToken::from(created))
+    }
+    async fn list_api_tokens(&self, user_id: &str) -> ApiResult<Vec<ApiToken>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<ApiTokenRow> = api_tokens::table
+            .filter(api_tokens::user_id.eq(user_id))
+            .filter(api_tokens::deleted.eq(false))
+            .order(api_tokens::created_at.desc())
+            .select(ApiTokenRow::as_select())
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows.into_iter().map(ApiToken::from).collect())
+    }
+    async fn find_api_token_by_hash(&self, hash: &str) -> ApiResult<Option<ApiToken>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let row: Option<ApiTokenRow> = api_tokens::table
+            .filter(api_tokens::token_hash.eq(hash))
+            .filter(api_tokens::deleted.eq(false))
+            .select(ApiTokenRow::as_select())
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(row.map(ApiToken::from))
+    }
+    async fn delete_api_token(&self, id: Uuid, user_id: &str) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(api_tokens::table)
+            .filter(api_tokens::id.eq(id))
+            .filter(api_tokens::user_id.eq(user_id))
+            .filter(api_tokens::deleted.eq(false))
+            .set(api_tokens::deleted.eq(true))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+}
+
 /// Учётные данные в памяти (демо и тесты).
 #[derive(Default)]
 pub struct MemAuth {
@@ -855,6 +915,7 @@ pub struct MemAuth {
     local_users: RwLock<Vec<(LocalUser, String)>>,
     reg_tokens: RwLock<Vec<RegistrationToken>>,
     oidc_grants: RwLock<Vec<OidcRoleGrant>>,
+    api_tokens: RwLock<Vec<ApiToken>>,
     login_events: RwLock<Vec<LoginEvent>>,
     totp: RwLock<Vec<UserTotp>>,
     /// Резервные коды: (логин, sha256-хэш, погашен?).
@@ -1254,6 +1315,52 @@ impl OidcGrantRepo for MemAuth {
     }
 }
 
+#[async_trait]
+impl ApiTokenRepo for MemAuth {
+    async fn create_api_token(&self, t: ApiTokenNew) -> ApiResult<ApiToken> {
+        let rec = ApiToken {
+            id: Uuid::new_v4(),
+            user_id: t.user_id,
+            username: t.username,
+            owner_name: t.owner_name,
+            name: t.name,
+            role: t.role,
+            token_hash: t.token_hash,
+            expires_at: t.expires_at,
+            created_at: chrono::Utc::now(),
+        };
+        self.api_tokens.write().unwrap().push(rec.clone());
+        Ok(rec)
+    }
+    async fn list_api_tokens(&self, user_id: &str) -> ApiResult<Vec<ApiToken>> {
+        let mut v: Vec<ApiToken> = self
+            .api_tokens
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|t| t.user_id == user_id)
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(v)
+    }
+    async fn find_api_token_by_hash(&self, hash: &str) -> ApiResult<Option<ApiToken>> {
+        Ok(self
+            .api_tokens
+            .read()
+            .unwrap()
+            .iter()
+            .find(|t| t.token_hash == hash)
+            .cloned())
+    }
+    async fn delete_api_token(&self, id: Uuid, user_id: &str) -> ApiResult<bool> {
+        let mut g = self.api_tokens.write().unwrap();
+        let before = g.len();
+        g.retain(|x| !(x.id == id && x.user_id == user_id));
+        Ok(g.len() != before)
+    }
+}
+
 /// Демо-набор локальных пользователей для наполнения админ-панели «Пользователи»
 /// в демо-режиме (без него список пуст). Разные роли и оба источника (local/ЕЛК),
 /// один заблокированный — чтобы фильтры списка были осмысленны. Пароль пустой:
@@ -1317,7 +1424,8 @@ pub fn provide(storage: &Storage, platform: &mut svod_kernel::platform::Platform
             platform.provide::<dyn LoginEventRepo>(s.clone());
             platform.provide::<dyn TotpRepo>(s.clone());
             platform.provide::<dyn RegistrationRepo>(s.clone());
-            platform.provide::<dyn OidcGrantRepo>(s);
+            platform.provide::<dyn OidcGrantRepo>(s.clone());
+            platform.provide::<dyn ApiTokenRepo>(s);
         }
         Storage::Memory { seed_demo } => {
             let s = Arc::new(MemAuth {
@@ -1333,7 +1441,8 @@ pub fn provide(storage: &Storage, platform: &mut svod_kernel::platform::Platform
             platform.provide::<dyn LoginEventRepo>(s.clone());
             platform.provide::<dyn TotpRepo>(s.clone());
             platform.provide::<dyn RegistrationRepo>(s.clone());
-            platform.provide::<dyn OidcGrantRepo>(s);
+            platform.provide::<dyn OidcGrantRepo>(s.clone());
+            platform.provide::<dyn ApiTokenRepo>(s);
         }
     }
 }
