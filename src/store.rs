@@ -235,7 +235,53 @@ pub trait OidcGrantRepo: Send + Sync {
     async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool>;
 }
 
+/// Долгоживущий API-токен (`mytask_*`). Личность владельца хранится СНИМКОМ
+/// (uid/username/owner_name/role на момент создания): auth-путь не ходит в
+/// справочник. Роль зафиксирована — при смене роли владельца токен нужно
+/// пересоздать (или отозвать).
+#[derive(Debug, Clone)]
+pub struct ApiToken {
+    pub id: Uuid,
+    pub user_id: String,
+    pub username: String,
+    pub owner_name: String,
+    /// Человекочитаемое имя токена (метка).
+    pub name: String,
+    pub role: String,
+    /// SHA-256 hex от plaintext (`mytask_…`). Сам токен не хранится.
+    pub token_hash: String,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Данные для создания API-токена (хэш уже посчитан вызывающим).
+#[derive(Debug, Clone)]
+pub struct ApiTokenNew {
+    pub user_id: String,
+    pub username: String,
+    pub owner_name: String,
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Суб-порт: долгоживущие API-токены агентов/интеграций.
+#[async_trait]
+pub trait ApiTokenRepo: Send + Sync {
+    /// Создать токен (хэш и снимок личности уже готовы).
+    async fn create_api_token(&self, t: ApiTokenNew) -> ApiResult<ApiToken>;
+    /// Токены владельца (свежие сначала) — для управления в настройках.
+    async fn list_api_tokens(&self, user_id: &str) -> ApiResult<Vec<ApiToken>>;
+    /// Найти токен по SHA-256 hex (для аутентификации). Отозванные — не отдавать.
+    async fn find_api_token_by_hash(&self, hash: &str) -> ApiResult<Option<ApiToken>>;
+    /// Отозвать (мягко удалить) токен владельца. true — если была строка.
+    async fn delete_api_token(&self, id: Uuid, user_id: &str) -> ApiResult<bool>;
+}
+
 svod_kernel::port!(dyn UserRepo, "UserRepo");
+
+svod_kernel::port!(dyn ApiTokenRepo, "ApiTokenRepo");
 
 svod_kernel::port!(dyn LoginEventRepo, "LoginEventRepo");
 

@@ -18,9 +18,9 @@ use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::storage::{PgPool, Storage, internal};
 
 use crate::store::{
-    LocalUser, LocalUserAuth, LocalUserNew, LoginEvent, LoginEventNew, LoginEventRepo,
-    OidcGrantRepo, OidcRoleGrant, OidcRoleGrantNew, RegistrationRepo, RegistrationToken,
-    RegistrationTokenNew, TotpRepo, UserRepo, UserTotp,
+    ApiToken, ApiTokenNew, ApiTokenRepo, LocalUser, LocalUserAuth, LocalUserNew, LoginEvent,
+    LoginEventNew, LoginEventRepo, OidcGrantRepo, OidcRoleGrant, OidcRoleGrantNew, RegistrationRepo,
+    RegistrationToken, RegistrationTokenNew, TotpRepo, UserRepo, UserTotp,
 };
 
 diesel::table! {
@@ -49,6 +49,21 @@ registration_tokens (id) {
     used_by -> Nullable<Text>,
     created_by -> Text,
     created_at -> Timestamptz,
+}
+}
+
+diesel::table! {
+api_tokens (id) {
+    id -> Uuid,
+    user_id -> Text,
+    username -> Text,
+    owner_name -> Text,
+    name -> Text,
+    role -> Text,
+    token_hash -> Text,
+    expires_at -> Nullable<Timestamptz>,
+    created_at -> Timestamptz,
+    deleted -> Bool,
 }
 }
 
@@ -164,6 +179,49 @@ struct RegTokenInsert {
     note: Option<String>,
     expires_at: chrono::DateTime<chrono::Utc>,
     created_by: String,
+}
+
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = api_tokens, check_for_backend(diesel::pg::Pg))]
+struct ApiTokenRow {
+    id: Uuid,
+    user_id: String,
+    username: String,
+    owner_name: String,
+    name: String,
+    role: String,
+    token_hash: String,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = api_tokens)]
+struct ApiTokenInsert {
+    id: Uuid,
+    user_id: String,
+    username: String,
+    owner_name: String,
+    name: String,
+    role: String,
+    token_hash: String,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<ApiTokenRow> for ApiToken {
+    fn from(r: ApiTokenRow) -> Self {
+        ApiToken {
+            id: r.id,
+            user_id: r.user_id,
+            username: r.username,
+            owner_name: r.owner_name,
+            name: r.name,
+            role: r.role,
+            token_hash: r.token_hash,
+            expires_at: r.expires_at,
+            created_at: r.created_at,
+        }
+    }
 }
 
 impl From<RegTokenRow> for RegistrationToken {

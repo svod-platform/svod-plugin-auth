@@ -91,4 +91,26 @@ ALTER TABLE ONLY oidc_role_grants
     ADD CONSTRAINT oidc_role_grants_pkey PRIMARY KEY (id);
 ALTER TABLE ONLY oidc_role_grants
     ADD CONSTRAINT oidc_role_grants_username_key UNIQUE (username);",
-)];
+    ),
+    // Долгоживущие API-токены (`mytask_*`) для агентов/интеграций. Личность
+    // владельца хранится снимком (uid/username/name/role) на момент создания —
+    // auth-путь не ходит в справочник пользователей.
+    Migration::new(
+        "2026-08-03-000000_api_tokens",
+        "CREATE TABLE api_tokens (
+    id uuid NOT NULL,
+    user_id text NOT NULL,
+    username text NOT NULL,
+    owner_name text NOT NULL,
+    name text NOT NULL,
+    role text NOT NULL,
+    token_hash text NOT NULL,
+    expires_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted boolean DEFAULT false NOT NULL,
+    CONSTRAINT api_tokens_pkey PRIMARY KEY (id)
+);
+CREATE UNIQUE INDEX idx_api_tokens_hash ON api_tokens USING btree (token_hash);
+CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
+    ),
+];
