@@ -205,6 +205,7 @@ impl Plugin for AuthPlugin {
             .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
             .route("/users", get(handlers::users))
+            .route("/users/{username}", get(handlers::user_profile))
             .route(
                 "/admin/users",
                 get(user_admin::list_users).post(user_admin::create_user),

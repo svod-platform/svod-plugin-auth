@@ -24,6 +24,7 @@ use utoipa::OpenApi;
         crate::handlers::logout,
         crate::handlers::me,
         crate::handlers::users,
+        crate::handlers::user_profile,
         crate::oidc::providers,
         crate::oidc::login,
         crate::oidc::callback,

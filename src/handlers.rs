@@ -910,3 +910,41 @@ pub async fn users(
     }
     Ok(Json(list))
 }
+
+/// Профиль коллеги по логину (для авторизованных). Идентичность на проводе —
+/// username, поэтому и профиль по username, а не по внутреннему uid.
+#[utoipa::path(
+    get, path = "/api/v1/users/{username}", tag = "auth",
+    params(("username" = String, Path, description = "логин пользователя")),
+    responses((status = 200, body = UserInfo), (status = 401), (status = 404))
+)]
+pub async fn user_profile(
+    State(cx): State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+    Path(username): Path<String>,
+) -> ApiResult<Json<UserInfo>> {
+    if user.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    let uname = username.trim();
+    // Встроенные аккаунты — из справочника (с email).
+    if let Some(info) = directory().into_iter().find(|u| u.username == uname) {
+        return Ok(Json(info));
+    }
+    // Локальные — из БД (только активные).
+    if let Some(u) = cx
+        .users
+        .list_local_users()
+        .await?
+        .into_iter()
+        .find(|u| u.username == uname && u.active)
+    {
+        return Ok(Json(UserInfo {
+            username: u.username,
+            name: u.name,
+            role: u.role,
+            email: u.email.filter(|e| !e.trim().is_empty()),
+        }));
+    }
+    Err(AppError::NotFound)
+}
