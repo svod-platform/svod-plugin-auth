@@ -80,6 +80,9 @@ pub struct ApiTokenView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Унаследованный токен (перенесён из прежней системы): работает, но требует
+    /// ротации. Фронт показывает бейдж и кнопку «Ротировать».
+    pub legacy: bool,
 }
 
 impl From<ApiToken> for ApiTokenView {
@@ -90,6 +93,7 @@ impl From<ApiToken> for ApiTokenView {
             role: t.role,
             expires_at: t.expires_at,
             created_at: t.created_at,
+            legacy: t.legacy,
         }
     }
 }
@@ -181,6 +185,54 @@ pub async fn revoke(
     } else {
         Err(AppError::NotFound)
     }
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/tokens/{id}/rotate", tag = "api-tokens",
+    description = "Ротировать токен: выпустить новый (виден один раз) и отозвать старый. \
+Так унаследованные (legacy) токены заменяются нативными.",
+    params(("id" = Uuid, Path, description = "uuid ротируемого токена")),
+    responses((status = 201, body = CreateApiTokenResponse), (status = 401), (status = 404))
+)]
+pub async fn rotate(
+    State(cx): State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<(StatusCode, Json<CreateApiTokenResponse>)> {
+    if user.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    // Старый токен — среди своих (по владельцу), иначе 404.
+    let old = cx
+        .api_tokens
+        .list_api_tokens(&user.uid)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or(AppError::NotFound)?;
+    // Новый нативный токен наследует метку/срок/личность старого.
+    let plaintext = gen_plaintext();
+    let created = cx
+        .api_tokens
+        .create_api_token(ApiTokenNew {
+            user_id: user.uid.clone(),
+            username: user.sub.clone(),
+            owner_name: user.name.clone(),
+            name: old.name.clone(),
+            role: user.role.key().to_string(),
+            token_hash: hash_token(&plaintext),
+            expires_at: old.expires_at,
+        })
+        .await?;
+    // Старый отзываем — прежний секрет перестаёт действовать.
+    cx.api_tokens.delete_api_token(id, &user.uid).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateApiTokenResponse {
+            token: plaintext,
+            view: created.into(),
+        }),
+    ))
 }
 
 // ── Резолвер для ядра ────────────────────────────────────────────────────────

@@ -22,7 +22,7 @@ pub mod store;
 pub mod totp;
 pub mod user_admin;
 
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use svod_kernel::platform::Port;
 
 use svod_kernel::AppState;
@@ -204,6 +204,7 @@ impl Plugin for AuthPlugin {
             .route("/auth/oidc/callback", get(oidc::callback))
             .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
+            .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/users", get(handlers::users))
             .route("/users/{username}", get(handlers::user_profile))
             .route(
@@ -242,6 +243,7 @@ impl Plugin for AuthPlugin {
             // API-токены (mytask_*) для агентов/интеграций.
             .route("/tokens", get(api_token::list).post(api_token::create))
             .route("/tokens/{id}", delete(api_token::revoke))
+            .route("/tokens/{id}/rotate", post(api_token::rotate))
     }
 }
 
@@ -317,6 +319,7 @@ impl svod_kernel::directory::Directory for AccountsDirectory {
                         name: u.name,
                         email: u.email,
                         role: u.role,
+                        avatar_url: u.avatar_url,
                     }),
             );
         }

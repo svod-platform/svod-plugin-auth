@@ -223,6 +223,9 @@ pub struct UserInfo {
     /// отсутствовать. Наружу отдаётся только авторизованным (см. me/users).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Аватар (ключ/URL в общем хранилище); None — фронт рисует инициалы.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
 }
 
 /// Ответ входа: либо пользователь (вход завершён), либо требование второго фактора.
@@ -265,11 +268,22 @@ pub struct TotpEnableResponse {
 }
 
 fn info(user_sub: &str, name: &str, role: Role, email: Option<String>) -> UserInfo {
+    info_av(user_sub, name, role, email, None)
+}
+
+fn info_av(
+    user_sub: &str,
+    name: &str,
+    role: Role,
+    email: Option<String>,
+    avatar_url: Option<String>,
+) -> UserInfo {
     UserInfo {
         username: user_sub.into(),
         name: name.into(),
         role: role.key().into(),
         email: email.filter(|e| !e.trim().is_empty()),
+        avatar_url: avatar_url.filter(|a| !a.trim().is_empty()),
     }
 }
 
@@ -288,6 +302,8 @@ pub fn directory_entries() -> Vec<svod_kernel::directory::DirectoryEntry> {
             name: a.name.clone(),
             email: Some(a.email.clone()).filter(|e| !e.trim().is_empty()),
             role: a.role.key().to_string(),
+            // Встроенные аккаунты аватаров не имеют.
+            avatar_url: None,
         })
         .collect()
 }
@@ -872,16 +888,26 @@ pub async fn me(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    // Email: встроенные аккаунты — из справочника, локальные — из БД по логину.
-    let email = match email_of(&user.sub) {
-        Some(e) => Some(e),
-        None => cx.users.list_local_users().await.ok().and_then(|us| {
-            us.into_iter()
-                .find(|u| u.username == user.sub)
-                .and_then(|u| u.email)
-        }),
+    // Email/аватар: встроенные аккаунты — из справочника (аватара нет),
+    // локальные — из БД по логину (одним проходом).
+    let (email, avatar) = match email_of(&user.sub) {
+        Some(e) => (Some(e), None),
+        None => cx
+            .users
+            .list_local_users()
+            .await
+            .ok()
+            .and_then(|us| us.into_iter().find(|u| u.username == user.sub))
+            .map(|u| (u.email, u.avatar_url))
+            .unwrap_or((None, None)),
     };
-    Ok(Json(info(&user.sub, &user.name, user.role.clone(), email)))
+    Ok(Json(info_av(
+        &user.sub,
+        &user.name,
+        user.role.clone(),
+        email,
+        avatar,
+    )))
 }
 
 /// Справочник учёток (для выбора при выдаче персонального доступа и т.п.).
@@ -905,6 +931,7 @@ pub async fn users(
                 name: u.name,
                 role: u.role,
                 email: u.email.filter(|e| !e.trim().is_empty()),
+                avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
             });
         }
     }
@@ -944,7 +971,58 @@ pub async fn user_profile(
             name: u.name,
             role: u.role,
             email: u.email.filter(|e| !e.trim().is_empty()),
+            avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
         }));
     }
     Err(AppError::NotFound)
+}
+
+/// Тело запроса смены собственного аватара.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarRequest {
+    /// Ключ/URL картинки из общего загрузчика (`/api/v1/uploads/…`). Пусто/None — снять аватар.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// Установить/снять собственный аватар. Только локальные учётки (у встроенных
+/// демо-аккаунтов нет строки в БД). Путь — по uid текущей сессии.
+#[utoipa::path(
+    put, path = "/api/v1/me/avatar", tag = "auth",
+    description = "Задать/снять свой аватар (ключ из общего загрузчика).",
+    request_body = AvatarRequest,
+    responses((status = 200, body = UserInfo), (status = 400), (status = 401))
+)]
+pub async fn set_my_avatar(
+    State(cx): State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<AvatarRequest>,
+) -> ApiResult<Json<UserInfo>> {
+    if user.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    // uid локальной учётки = её id (uuid). Встроенные аккаунты (uid = логин) не
+    // редактируемы — у них нет строки в local_users.
+    let id = uuid::Uuid::parse_str(&user.uid)
+        .map_err(|_| AppError::BadRequest("аватар доступен только локальным учёткам".into()))?;
+    let avatar = req
+        .avatar_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if !cx.users.set_local_user_avatar(id, avatar.clone()).await? {
+        return Err(AppError::NotFound);
+    }
+    let email = cx.users.list_local_users().await.ok().and_then(|us| {
+        us.into_iter()
+            .find(|u| u.id == id)
+            .and_then(|u| u.email)
+    });
+    Ok(Json(info_av(
+        &user.sub,
+        &user.name,
+        user.role.clone(),
+        email,
+        avatar,
+    )))
 }

@@ -69,6 +69,8 @@ pub struct LocalUser {
     pub created_by: String,
     /// Источник учётной записи: `local` (вход по паролю) | `oidc` (вход через ЕЛК).
     pub source: String,
+    /// Аватар: ключ/URL картинки в общем хранилище (`/api/v1/uploads/…`). None — нет.
+    pub avatar_url: Option<String>,
 }
 
 /// Данные для проверки входа локального пользователя (с хэшем пароля).
@@ -160,6 +162,8 @@ pub trait UserRepo: Send + Sync {
     ) -> ApiResult<Option<LocalUser>>;
     /// Сменить пароль (по хэшу). true — если пользователь найден.
     async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool>;
+    /// Установить/снять аватар (ключ/URL картинки). true — если пользователь найден.
+    async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool>;
     /// Удалить локального пользователя. true — если был.
     async fn delete_local_user(&self, id: Uuid) -> ApiResult<bool>;
 }
@@ -252,6 +256,9 @@ pub struct ApiToken {
     pub token_hash: String,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Унаследованный токен: перенесён из прежней системы. Работает, но фронт
+    /// показывает бейдж «ротируйте»; после ротации заменяется нативным.
+    pub legacy: bool,
 }
 
 /// Данные для создания API-токена (хэш уже посчитан вызывающим).

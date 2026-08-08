@@ -113,4 +113,16 @@ ALTER TABLE ONLY oidc_role_grants
 CREATE UNIQUE INDEX idx_api_tokens_hash ON api_tokens USING btree (token_hash);
 CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
     ),
+    // Аватар пользователя (ключ/URL картинки в общем хранилище). Nullable —
+    // у большинства учёток аватара нет, фронт показывает инициалы.
+    Migration::new(
+        "2026-08-08-000000_local_users_avatar",
+        "ALTER TABLE local_users ADD COLUMN IF NOT EXISTS avatar_url text;",
+    ),
+    // Пометка «унаследованный» токен: перенесён из прежней системы. Работает,
+    // но в интерфейсе просит ротацию; после ротации заменяется нативным.
+    Migration::new(
+        "2026-08-08-000001_api_tokens_legacy",
+        "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS legacy boolean DEFAULT false NOT NULL;",
+    ),
 ];

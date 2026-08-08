@@ -23,6 +23,7 @@ use utoipa::OpenApi;
         crate::handlers::forgot_password,
         crate::handlers::logout,
         crate::handlers::me,
+        crate::handlers::set_my_avatar,
         crate::handlers::users,
         crate::handlers::user_profile,
         crate::oidc::providers,
@@ -49,6 +50,7 @@ use utoipa::OpenApi;
         crate::api_token::create,
         crate::api_token::list,
         crate::api_token::revoke,
+        crate::api_token::rotate,
     ),
     components(schemas(
         crate::dto::LocalUserView,
@@ -65,6 +67,7 @@ use utoipa::OpenApi;
         crate::dto::ForgotPasswordRequest,
         crate::handlers::LoginRequest,
         crate::handlers::UserInfo,
+        crate::handlers::AvatarRequest,
         crate::handlers::LoginResponse,
         crate::handlers::TotpCodeRequest,
         crate::handlers::TotpSetupResponse,

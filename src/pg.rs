@@ -35,6 +35,7 @@ local_users (id) {
     created_at -> Timestamptz,
     created_by -> Text,
     source -> Text,
+    avatar_url -> Nullable<Text>,
 }
 }
 
@@ -64,6 +65,7 @@ api_tokens (id) {
     expires_at -> Nullable<Timestamptz>,
     created_at -> Timestamptz,
     deleted -> Bool,
+    legacy -> Bool,
 }
 }
 
@@ -125,6 +127,7 @@ struct LocalUserRow {
     created_at: chrono::DateTime<chrono::Utc>,
     created_by: String,
     source: String,
+    avatar_url: Option<String>,
 }
 
 #[derive(Insertable)]
@@ -152,6 +155,7 @@ impl From<LocalUserRow> for LocalUser {
             created_at: r.created_at,
             created_by: r.created_by,
             source: r.source,
+            avatar_url: r.avatar_url,
         }
     }
 }
@@ -193,6 +197,7 @@ struct ApiTokenRow {
     token_hash: String,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     created_at: chrono::DateTime<chrono::Utc>,
+    legacy: bool,
 }
 
 #[derive(Insertable)]
@@ -220,6 +225,7 @@ impl From<ApiTokenRow> for ApiToken {
             token_hash: r.token_hash,
             expires_at: r.expires_at,
             created_at: r.created_at,
+            legacy: r.legacy,
         }
     }
 }
@@ -441,10 +447,39 @@ impl UserRepo for PgAuth {
             .await
             .optional()
             .map_err(internal)?;
+        // Примирение по email: логин не совпал, но есть перенесённая запись с той же
+        // почтой (после legacy-апгрейда username — временный). Подхватываем её:
+        // присваиваем настоящий `preferred_username`, id/роль/source сохраняем —
+        // поэтому uid остаётся прежним и задачи пользователя резолвятся.
+        let by_email: Option<LocalUserRow> = if existing.is_none() {
+            match email.map(str::trim).filter(|e| !e.is_empty()) {
+                Some(e) => local_users::table
+                    .filter(local_users::email.eq(e))
+                    .select(LocalUserRow::as_select())
+                    .first(&mut *conn)
+                    .await
+                    .optional()
+                    .map_err(internal)?,
+                None => None,
+            }
+        } else {
+            None
+        };
         let row: LocalUserRow = if existing.is_some() {
             // Обновляем имя/почту, роль и source не трогаем (роль задаёт админ).
             diesel::update(local_users::table.filter(local_users::username.eq(username)))
                 .set((
+                    local_users::name.eq(name.to_string()),
+                    local_users::email.eq(email.map(str::to_string)),
+                ))
+                .returning(LocalUserRow::as_select())
+                .get_result(&mut *conn)
+                .await
+                .map_err(internal)?
+        } else if let Some(migrated) = by_email {
+            diesel::update(local_users::table.find(migrated.id))
+                .set((
+                    local_users::username.eq(username.to_string()),
                     local_users::name.eq(name.to_string()),
                     local_users::email.eq(email.map(str::to_string)),
                 ))
@@ -518,6 +553,16 @@ impl UserRepo for PgAuth {
         let mut conn = self.pool.get().await.map_err(internal)?;
         let n = diesel::update(local_users::table.find(id))
             .set(local_users::password_hash.eq(password_hash))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+
+    async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(local_users::table.find(id))
+            .set(local_users::avatar_url.eq(avatar_url))
             .execute(&mut *conn)
             .await
             .map_err(internal)?;
@@ -993,6 +1038,7 @@ impl UserRepo for MemAuth {
             created_at: chrono::Utc::now(),
             created_by: u.created_by,
             source: "local".into(),
+            avatar_url: None,
         };
         g.push((rec.clone(), u.password_hash));
         Ok(rec)
@@ -1008,6 +1054,17 @@ impl UserRepo for MemAuth {
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.username == username) {
             u.name = name.to_string();
             u.email = email.map(str::to_string);
+            return Ok(u.clone());
+        }
+        // Примирение по email: логин не совпал — подхватываем перенесённую запись с
+        // той же почтой, присваивая настоящий `preferred_username` (id/роль сохраняем).
+        if let Some(e) = email.map(str::trim).filter(|e| !e.is_empty())
+            && let Some((u, _)) = g
+                .iter_mut()
+                .find(|(u, _)| u.email.as_deref() == Some(e))
+        {
+            u.username = username.to_string();
+            u.name = name.to_string();
             return Ok(u.clone());
         }
         // Новый пользователь из ЕЛК: применяем предназначенную роль (если задана
@@ -1036,6 +1093,7 @@ impl UserRepo for MemAuth {
             created_at: chrono::Utc::now(),
             created_by: "oidc".into(),
             source: "oidc".into(),
+            avatar_url: None,
         };
         g.push((rec.clone(), String::new()));
         Ok(rec)
@@ -1066,6 +1124,15 @@ impl UserRepo for MemAuth {
         let mut g = self.local_users.write().unwrap();
         if let Some((_, hash)) = g.iter_mut().find(|(u, _)| u.id == id) {
             *hash = password_hash;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool> {
+        let mut g = self.local_users.write().unwrap();
+        if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
+            u.avatar_url = avatar_url;
             return Ok(true);
         }
         Ok(false)
@@ -1328,6 +1395,7 @@ impl ApiTokenRepo for MemAuth {
             token_hash: t.token_hash,
             expires_at: t.expires_at,
             created_at: chrono::Utc::now(),
+            legacy: false,
         };
         self.api_tokens.write().unwrap().push(rec.clone());
         Ok(rec)
@@ -1386,6 +1454,7 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
                 created_at: now - chrono::Duration::days(days_ago),
                 created_by: "seed".into(),
                 source: source.into(),
+                avatar_url: None,
             },
             String::new(),
         )
