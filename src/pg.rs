@@ -337,6 +337,34 @@ pub struct PgAuth {
     default_role: String,
 }
 
+/// Перенести строки СВОИХ таблиц, завязанных на логин, при его смене.
+///
+/// Логин — не стабильный ключ: он меняется при переименовании в админке и при
+/// примирении по почте на первом входе через ЕЛК. Без переноса человек теряет
+/// привязанный второй фактор, коды восстановления и историю входов.
+async fn move_auth_rows_by_username(
+    conn: &mut diesel_async::AsyncPgConnection,
+    from: &str,
+    to: &str,
+) -> ApiResult<()> {
+    diesel::update(user_totp::table.filter(user_totp::username.eq(from)))
+        .set(user_totp::username.eq(to.to_string()))
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    diesel::update(totp_recovery_codes::table.filter(totp_recovery_codes::username.eq(from)))
+        .set(totp_recovery_codes::username.eq(to.to_string()))
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    diesel::update(user_login_events::table.filter(user_login_events::username.eq(from)))
+        .set(user_login_events::username.eq(to.to_string()))
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
 #[async_trait]
 impl UserRepo for PgAuth {
     async fn list_local_users(&self) -> ApiResult<Vec<LocalUser>> {
@@ -437,8 +465,11 @@ impl UserRepo for PgAuth {
         username: &str,
         name: &str,
         email: Option<&str>,
-    ) -> ApiResult<LocalUser> {
+    ) -> ApiResult<(LocalUser, Option<String>)> {
         let mut conn = self.pool.get().await.map_err(internal)?;
+        // Прежний логин, если запись подхватим по почте: по нему завязаны свои
+        // таблицы (2FA, коды восстановления, журнал входов) и уведомления.
+        let mut renamed_from: Option<String> = None;
         // Есть ли уже запись (любого источника) с таким логином?
         let existing: Option<LocalUserRow> = local_users::table
             .filter(local_users::username.eq(username))
@@ -477,6 +508,9 @@ impl UserRepo for PgAuth {
                 .await
                 .map_err(internal)?
         } else if let Some(migrated) = by_email {
+            if migrated.username != username {
+                renamed_from = Some(migrated.username.clone());
+            }
             diesel::update(local_users::table.find(migrated.id))
                 .set((
                     local_users::username.eq(username.to_string()),
@@ -520,7 +554,12 @@ impl UserRepo for PgAuth {
                 .await
                 .map_err(internal)?
         };
-        Ok(LocalUser::from(row))
+        // Свои таблицы, завязанные на логин, переносим здесь же: снаружи про них
+        // никто не знает, а без переноса человек теряет 2FA и историю входов.
+        if let Some(prev) = renamed_from.as_deref() {
+            move_auth_rows_by_username(&mut conn, prev, username).await?;
+        }
+        Ok((LocalUser::from(row), renamed_from))
     }
 
     async fn update_local_user(
@@ -1049,12 +1088,12 @@ impl UserRepo for MemAuth {
         username: &str,
         name: &str,
         email: Option<&str>,
-    ) -> ApiResult<LocalUser> {
+    ) -> ApiResult<(LocalUser, Option<String>)> {
         let mut g = self.local_users.write().unwrap();
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.username == username) {
             u.name = name.to_string();
             u.email = email.map(str::to_string);
-            return Ok(u.clone());
+            return Ok((u.clone(), None));
         }
         // Примирение по email: логин не совпал — подхватываем перенесённую запись с
         // той же почтой, присваивая настоящий `preferred_username` (id/роль сохраняем).
@@ -1063,9 +1102,11 @@ impl UserRepo for MemAuth {
                 .iter_mut()
                 .find(|(u, _)| u.email.as_deref() == Some(e))
         {
+            let prev = u.username.clone();
             u.username = username.to_string();
             u.name = name.to_string();
-            return Ok(u.clone());
+            let renamed = (prev != username).then_some(prev);
+            return Ok((u.clone(), renamed));
         }
         // Новый пользователь из ЕЛК: применяем предназначенную роль (если задана
         // и ещё не применена) и одноразово её гасим; иначе роль по умолчанию.
@@ -1096,7 +1137,7 @@ impl UserRepo for MemAuth {
             avatar_url: None,
         };
         g.push((rec.clone(), String::new()));
-        Ok(rec)
+        Ok((rec, None))
     }
 
     async fn update_local_user(

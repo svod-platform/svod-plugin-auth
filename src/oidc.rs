@@ -374,7 +374,9 @@ pub async fn callback(
         .unwrap_or_else(|| claims.preferred_username.clone());
     // Роль берём ИЗ НАШЕЙ БД, а не из ролей чужого realm Keycloak: при первом входе
     // заводим пользователя как Reader, дальше роль назначает админ в «Пользователях».
-    let lu = match cx
+    // Второй элемент — прежний логин, если запись подхватили по почте: тогда за
+    // человеком нужно перенести и то, что подписано логином (уведомления).
+    let (lu, renamed_from) = match cx
         .users
         .upsert_oidc_user(&claims.preferred_username, &name, claims.email.as_deref())
         .await
@@ -387,6 +389,14 @@ pub async fn callback(
     };
     if !lu.active {
         return fail(jar, "inactive");
+    }
+    // Логин сменился — двигаем за человеком чужие данные, подписанные логином
+    // (уведомления и т.п.). Свои таблицы auth перенёс уже сам, в хранилище.
+    if let Some(prev) = renamed_from {
+        let moved = svod_kernel::authorship::reassign(&cx.platform, prev.clone(), lu.username.clone()).await;
+        if moved > 0 {
+            tracing::info!("ЕЛК: перенесено записей {moved} с логина {prev} на {}", lu.username);
+        }
     }
     // Журнал входа через ЕЛК (best-effort).
     let (ip, ua, browser, os) = crate::handlers::client_meta(&headers);
