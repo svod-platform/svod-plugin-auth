@@ -57,6 +57,7 @@ fn view_with_login(u: LocalUser, last: Option<&LoginEvent>) -> LocalUserView {
         source: u.source,
         last_login_at: last.map(|e| e.occurred_at.to_rfc3339()),
         last_login_method: last.map(|e| e.method.clone()),
+        avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
     }
 }
 
