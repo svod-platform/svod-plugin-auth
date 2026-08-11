@@ -125,4 +125,11 @@ CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
         "2026-08-08-000001_api_tokens_legacy",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS legacy boolean DEFAULT false NOT NULL;",
     ),
+    // Отметка последнего использования. Без неё владелец нескольких токенов не
+    // может ответить на простой вопрос «а какой из них сейчас работает» —
+    // секрет в базе не хранится, сравнить не с чем.
+    Migration::new(
+        "2026-08-11-000000_api_tokens_last_used",
+        "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS last_used_at timestamp with time zone;",
+    ),
 ];

@@ -83,6 +83,11 @@ pub struct ApiTokenView {
     /// Унаследованный токен (перенесён из прежней системы): работает, но требует
     /// ротации. Фронт показывает бейдж и кнопку «Ротировать».
     pub legacy: bool,
+    /// Последнее использование. По нему владелец нескольких токенов понимает,
+    /// какой из них сейчас в деле: секрет в базе не хранится, сравнить не с чем.
+    /// `None` — с момента появления отметки токеном не пользовались.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<ApiToken> for ApiTokenView {
@@ -94,6 +99,7 @@ impl From<ApiToken> for ApiTokenView {
             expires_at: t.expires_at,
             created_at: t.created_at,
             legacy: t.legacy,
+            last_used_at: t.last_used_at,
         }
     }
 }
@@ -210,16 +216,31 @@ pub async fn rotate(
         .into_iter()
         .find(|t| t.id == id)
         .ok_or(AppError::NotFound)?;
-    // Новый нативный токен наследует метку/срок/личность старого.
+    // Новый токен наследует метку и срок старого, а личность берёт СВЕЖУЮ из
+    // справочника по стабильному uid. Раньше она бралась из `user` — то есть из
+    // снимка того, кто вызывает; при ротации самим токеном устаревший логин
+    // просто переезжал в новый токен и продолжал врать.
+    let fresh = svod_kernel::directory::entries_of(&cx.platform)
+        .await
+        .into_iter()
+        .find(|e| e.uid == user.uid);
+    let (username, owner_name, role) = match fresh {
+        Some(e) => (e.username, e.name, e.role),
+        None => (
+            user.sub.clone(),
+            user.name.clone(),
+            user.role.key().to_string(),
+        ),
+    };
     let plaintext = gen_plaintext();
     let created = cx
         .api_tokens
         .create_api_token(ApiTokenNew {
             user_id: user.uid.clone(),
-            username: user.sub.clone(),
-            owner_name: user.name.clone(),
+            username,
+            owner_name,
             name: old.name.clone(),
-            role: user.role.key().to_string(),
+            role,
             token_hash: hash_token(&plaintext),
             expires_at: old.expires_at,
         })
@@ -236,6 +257,10 @@ pub async fn rotate(
 }
 
 // ── Резолвер для ядра ────────────────────────────────────────────────────────
+/// Насколько загрубляется отметка использования: чаще раза в N минут в БД не
+/// пишем. Для ответа на вопрос «каким токеном сейчас ходят» точности хватает.
+const TOUCH_EVERY_MIN: i64 = 5;
+
 /// Реализация ядрового порта: bearer `mytask_…` → личность из снимка токена.
 pub struct TokenResolver {
     pub repo: Arc<dyn ApiTokenRepo>,
@@ -260,6 +285,22 @@ impl ApiTokenResolver for TokenResolver {
         {
             return None;
         }
+        // Отметка использования — с загрублением до TOUCH_EVERY и в фоне: она
+        // нужна человеку в настройках, а не запросу, и платить за неё записью в
+        // БД на каждый вызов API незачем.
+        let now = chrono::Utc::now();
+        let stale = t
+            .last_used_at
+            .is_none_or(|prev| now - prev >= chrono::Duration::minutes(TOUCH_EVERY_MIN));
+        if stale {
+            let repo = self.repo.clone();
+            let id = t.id;
+            tokio::spawn(async move {
+                if let Err(e) = repo.touch_api_token(id, now).await {
+                    tracing::warn!("отметка использования токена не записана: {e}");
+                }
+            });
+        }
         Some(AuthUser {
             uid: t.user_id,
             sub: t.username,
@@ -267,5 +308,67 @@ impl ApiTokenResolver for TokenResolver {
             role: Role::new(t.role),
             model,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::MemAuth;
+    use crate::store::ApiTokenNew;
+
+    fn new_token(user_id: &str, username: &str, role: &str) -> ApiTokenNew {
+        ApiTokenNew {
+            user_id: user_id.into(),
+            username: username.into(),
+            owner_name: "Кто-то".into(),
+            name: "agent".into(),
+            role: role.into(),
+            token_hash: hash_token(&gen_plaintext()),
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn снимок_личности_едет_за_учёткой() {
+        let repo = MemAuth::default();
+        repo.create_api_token(new_token("uid-1", "badlord", "admin"))
+            .await
+            .unwrap();
+        repo.create_api_token(new_token("uid-2", "чужой", "employee"))
+            .await
+            .unwrap();
+
+        let n = repo
+            .refresh_api_token_owner("uid-1", "pr0tankist", "Сергей Раскутин", "manager")
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "тронут только токен своего владельца");
+
+        let mine = repo.list_api_tokens("uid-1").await.unwrap();
+        assert_eq!(mine[0].username, "pr0tankist");
+        assert_eq!(mine[0].owner_name, "Сергей Раскутин");
+        // Роль тоже часть снимка: иначе понижённый администратор сохранял бы
+        // прежние права, пока ходит токеном.
+        assert_eq!(mine[0].role, "manager");
+
+        let other = repo.list_api_tokens("uid-2").await.unwrap();
+        assert_eq!(other[0].username, "чужой", "чужой токен не задет");
+        assert_eq!(other[0].role, "employee");
+    }
+
+    #[tokio::test]
+    async fn отметка_использования_проставляется() {
+        let repo = MemAuth::default();
+        let t = repo
+            .create_api_token(new_token("uid-1", "badlord", "admin"))
+            .await
+            .unwrap();
+        assert!(t.last_used_at.is_none(), "свежий токен ещё не использован");
+
+        let at = chrono::Utc::now();
+        repo.touch_api_token(t.id, at).await.unwrap();
+        let after = repo.list_api_tokens("uid-1").await.unwrap();
+        assert_eq!(after[0].last_used_at, Some(at));
     }
 }

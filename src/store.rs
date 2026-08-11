@@ -262,6 +262,9 @@ pub struct ApiToken {
     /// Унаследованный токен: перенесён из прежней системы. Работает, но фронт
     /// показывает бейдж «ротируйте»; после ротации заменяется нативным.
     pub legacy: bool,
+    /// Когда токеном пользовались в последний раз. `None` — ни разу с момента,
+    /// как отметка появилась. Обновляется с загрубением (см. `touch_api_token`).
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Данные для создания API-токена (хэш уже посчитан вызывающим).
@@ -287,6 +290,23 @@ pub trait ApiTokenRepo: Send + Sync {
     async fn find_api_token_by_hash(&self, hash: &str) -> ApiResult<Option<ApiToken>>;
     /// Отозвать (мягко удалить) токен владельца. true — если была строка.
     async fn delete_api_token(&self, id: Uuid, user_id: &str) -> ApiResult<bool>;
+    /// Обновить снимок личности во ВСЕХ живых токенах владельца (по стабильному
+    /// uid). Личность в токене — снимок на момент создания: после смены логина
+    /// он врал, и `/me` по токену показывал прежнее имя, тогда как авторство
+    /// записей уже переехало. Возвращает число обновлённых строк.
+    async fn refresh_api_token_owner(
+        &self,
+        user_id: &str,
+        username: &str,
+        owner_name: &str,
+        role: &str,
+    ) -> ApiResult<u64>;
+    /// Отметить факт использования токена.
+    async fn touch_api_token(
+        &self,
+        id: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ApiResult<()>;
 }
 
 svod_kernel::port!(dyn UserRepo, "UserRepo");

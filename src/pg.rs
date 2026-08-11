@@ -66,6 +66,7 @@ api_tokens (id) {
     created_at -> Timestamptz,
     deleted -> Bool,
     legacy -> Bool,
+    last_used_at -> Nullable<Timestamptz>,
 }
 }
 
@@ -198,6 +199,7 @@ struct ApiTokenRow {
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     created_at: chrono::DateTime<chrono::Utc>,
     legacy: bool,
+    last_used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Insertable)]
@@ -226,6 +228,7 @@ impl From<ApiTokenRow> for ApiToken {
             expires_at: r.expires_at,
             created_at: r.created_at,
             legacy: r.legacy,
+            last_used_at: r.last_used_at,
         }
     }
 }
@@ -988,6 +991,43 @@ impl ApiTokenRepo for PgAuth {
             .map_err(internal)?;
         Ok(n > 0)
     }
+
+    async fn refresh_api_token_owner(
+        &self,
+        user_id: &str,
+        username: &str,
+        owner_name: &str,
+        role: &str,
+    ) -> ApiResult<u64> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(api_tokens::table)
+            .filter(api_tokens::user_id.eq(user_id))
+            .filter(api_tokens::deleted.eq(false))
+            .set((
+                api_tokens::username.eq(username.to_string()),
+                api_tokens::owner_name.eq(owner_name.to_string()),
+                api_tokens::role.eq(role.to_string()),
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n as u64)
+    }
+
+    async fn touch_api_token(
+        &self,
+        id: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::update(api_tokens::table)
+            .filter(api_tokens::id.eq(id))
+            .set(api_tokens::last_used_at.eq(Some(at)))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
 }
 
 /// Учётные данные в памяти (демо и тесты).
@@ -1437,6 +1477,7 @@ impl ApiTokenRepo for MemAuth {
             expires_at: t.expires_at,
             created_at: chrono::Utc::now(),
             legacy: false,
+            last_used_at: None,
         };
         self.api_tokens.write().unwrap().push(rec.clone());
         Ok(rec)
@@ -1467,6 +1508,35 @@ impl ApiTokenRepo for MemAuth {
         let before = g.len();
         g.retain(|x| !(x.id == id && x.user_id == user_id));
         Ok(g.len() != before)
+    }
+
+    async fn refresh_api_token_owner(
+        &self,
+        user_id: &str,
+        username: &str,
+        owner_name: &str,
+        role: &str,
+    ) -> ApiResult<u64> {
+        let mut g = self.api_tokens.write().unwrap();
+        let mut n = 0;
+        for t in g.iter_mut().filter(|t| t.user_id == user_id) {
+            t.username = username.to_string();
+            t.owner_name = owner_name.to_string();
+            t.role = role.to_string();
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    async fn touch_api_token(
+        &self,
+        id: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ApiResult<()> {
+        if let Some(t) = self.api_tokens.write().unwrap().iter_mut().find(|t| t.id == id) {
+            t.last_used_at = Some(at);
+        }
+        Ok(())
     }
 }
 

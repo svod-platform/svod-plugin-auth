@@ -397,6 +397,19 @@ pub async fn callback(
         if moved > 0 {
             tracing::info!("ЕЛК: перенесено записей {moved} с логина {prev} на {}", lu.username);
         }
+        // Личность в API-токенах — снимок на момент их создания, и он остаётся
+        // со старым логином: `/me` по токену показывал бы прежнее имя, тогда
+        // как авторство записей уже переехало. Токены найдутся по стабильному
+        // uid — секрет для этого не нужен.
+        match cx
+            .api_tokens
+            .refresh_api_token_owner(&lu.id.to_string(), &lu.username, &lu.name, &lu.role)
+            .await
+        {
+            Ok(n) if n > 0 => tracing::info!("ЕЛК: обновлён снимок личности в {n} API-токенах"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("снимок личности в API-токенах не обновлён: {e}"),
+        }
     }
     // Журнал входа через ЕЛК (best-effort).
     let (ip, ua, browser, os) = crate::handlers::client_meta(&headers);

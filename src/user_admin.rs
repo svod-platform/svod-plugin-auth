@@ -223,6 +223,24 @@ pub async fn update_user(
         .update_local_user(id, new_username, name, email, role, req.active)
         .await?
         .ok_or(AppError::NotFound)?;
+    // Личность в API-токенах — снимок на момент создания, и он не следил за
+    // учёткой: после переименования `/me` по токену показывал прежний логин, а
+    // после смены роли понижённый администратор сохранял прежние права, пока
+    // ходил токеном. Обновляем снимок по стабильному uid при любом изменении.
+    match cx
+        .api_tokens
+        .refresh_api_token_owner(
+            &updated.id.to_string(),
+            &updated.username,
+            &updated.name,
+            &updated.role,
+        )
+        .await
+    {
+        Ok(n) if n > 0 => tracing::info!("обновлён снимок личности в {n} API-токенах"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("снимок личности в API-токенах не обновлён: {e}"),
+    }
     // Live-обновление: админам — перерисовать список, затронутому пользователю
     // (по логину в code) — перечитать /me, если сменили роль/активность.
     notify_user_changed(&cx, &updated.username, &user);
