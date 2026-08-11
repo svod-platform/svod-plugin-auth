@@ -453,7 +453,10 @@ pub async fn logout(jar: CookieJar) -> Response {
     let jar = jar
         .remove(Cookie::build(crate::handlers::COOKIE).path("/").build())
         .remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
-    (jar, Redirect::to("/login")).into_response()
+    // Метка «только что вышли»: без неё страница входа при выключенном локальном
+    // входе сразу уводит на ЕЛК, где сессия Keycloak жива, — и человек мгновенно
+    // оказывается внутри снова. Со стороны это выглядит как «кнопка не работает».
+    (jar, Redirect::to("/login?logout=1")).into_response()
 }
 
 async fn exchange_code(rt: &Runtime, code: &str, verifier: &str) -> anyhow::Result<TokenResp> {
