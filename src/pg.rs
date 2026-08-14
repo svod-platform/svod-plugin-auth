@@ -1485,7 +1485,7 @@ impl ApiTokenRepo for MemAuth {
             .filter(|t| t.user_id == user_id)
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        v.sort_by_key(|t| std::cmp::Reverse(t.created_at));
         Ok(v)
     }
     async fn find_api_token_by_hash(&self, hash: &str) -> ApiResult<Option<ApiToken>> {
