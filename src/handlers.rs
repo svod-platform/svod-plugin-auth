@@ -888,6 +888,24 @@ pub async fn me(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
+    // Логин берём из СПРАВОЧНИКА по стабильному uid, а не из того, что принёс
+    // предъявитель. У сессии они совпадают, а у API-токена `sub` — снимок на
+    // момент выпуска: после смены логина он устаревает, и /me начинал отдавать
+    // имя, которого остальной API уже не знает. Агенты честно брали логин
+    // отсюда (описания инструментов прямо велят) и получали «пользователь не
+    // найден» на первом же шаге.
+    let user = match svod_kernel::directory::entries_of(&cx.platform)
+        .await
+        .into_iter()
+        .find(|e| e.uid == user.uid)
+    {
+        Some(e) => svod_kernel::domain::access::AuthUser {
+            sub: e.username,
+            name: e.name,
+            ..user
+        },
+        None => user,
+    };
     // Email/аватар: встроенные аккаунты — из справочника (аватара нет),
     // локальные — из БД по логину (одним проходом).
     let (email, avatar) = match email_of(&user.sub) {

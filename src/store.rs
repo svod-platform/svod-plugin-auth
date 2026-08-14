@@ -135,6 +135,9 @@ pub struct LoginEventNew {
 pub trait UserRepo: Send + Sync {
     /// Все локальные пользователи (без хэшей), свежие сначала.
     async fn list_local_users(&self) -> ApiResult<Vec<LocalUser>>;
+    /// Актуальная запись по СТАБИЛЬНОМУ uid. Нужна там, где личность взята из
+    /// долгоживущего снимка (API-токен): логин человек может сменить, uid — нет.
+    async fn find_local_user_by_uid(&self, uid: &str) -> ApiResult<Option<LocalUser>>;
     /// Данные для входа локального пользователя по логину (с хэшем), если есть.
     async fn find_local_user_auth(&self, username: &str) -> ApiResult<Option<LocalUserAuth>>;
     /// Email локального пользователя по логину (для уведомлений).

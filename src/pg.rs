@@ -381,6 +381,22 @@ impl UserRepo for PgAuth {
         Ok(rows.into_iter().map(LocalUser::from).collect())
     }
 
+    async fn find_local_user_by_uid(&self, uid: &str) -> ApiResult<Option<LocalUser>> {
+        let Ok(id) = uuid::Uuid::parse_str(uid) else {
+            // Встроенные аккаунты живут не в таблице, их uid — это логин.
+            return Ok(None);
+        };
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let row: Option<LocalUserRow> = local_users::table
+            .filter(local_users::id.eq(id))
+            .select(LocalUserRow::as_select())
+            .first(&mut *conn)
+            .await
+            .optional()
+            .map_err(internal)?;
+        Ok(row.map(LocalUser::from))
+    }
+
     async fn find_local_user_auth(&self, login: &str) -> ApiResult<Option<LocalUserAuth>> {
         let mut conn = self.pool.get().await.map_err(internal)?;
         let to_auth = |row: Option<LocalUserRow>| {
@@ -1048,6 +1064,19 @@ pub struct MemAuth {
 
 #[async_trait]
 impl UserRepo for MemAuth {
+    async fn find_local_user_by_uid(&self, uid: &str) -> ApiResult<Option<LocalUser>> {
+        let Ok(id) = uuid::Uuid::parse_str(uid) else {
+            return Ok(None);
+        };
+        Ok(self
+            .local_users
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .find(|u| u.id == id))
+    }
+
     async fn list_local_users(&self) -> ApiResult<Vec<LocalUser>> {
         let mut v: Vec<LocalUser> = self
             .local_users

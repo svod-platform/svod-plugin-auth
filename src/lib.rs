@@ -161,6 +161,7 @@ impl Plugin for AuthPlugin {
         platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
             api_token::TokenResolver {
                 repo: platform.require::<dyn store::ApiTokenRepo>(),
+                users: platform.require::<dyn store::UserRepo>(),
             },
         ));
         // Справочник людей платформы закрывает плагин учёток: встроенные

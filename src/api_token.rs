@@ -264,6 +264,8 @@ const TOUCH_EVERY_MIN: i64 = 5;
 /// Реализация ядрового порта: bearer `mytask_…` → личность из снимка токена.
 pub struct TokenResolver {
     pub repo: Arc<dyn ApiTokenRepo>,
+    /// Справочник учёток: личность берём отсюда по стабильному uid.
+    pub users: Arc<dyn crate::store::UserRepo>,
 }
 
 #[async_trait::async_trait]
@@ -301,11 +303,26 @@ impl ApiTokenResolver for TokenResolver {
                 }
             });
         }
+        // Личность — из справочника по стабильному uid, а НЕ из снимка в токене.
+        // Снимок делается один раз при выдаче и с тех пор врёт: у человека
+        // сменился логин — и всё, что ищется по логину, перестало находиться.
+        // Наблюдалось на проде: `/tokens` (ключ — uid) отдавал токены, а
+        // `/notifications` (ключ — логин) отдавал пустой список тому же
+        // человеку. Роль тоже обновляем: понижение в правах должно доходить до
+        // выданных токенов, иначе отобранный доступ живёт до отзыва токена.
+        let fresh = self.users.find_local_user_by_uid(&t.user_id).await.ok().flatten();
+        let (sub, name, role) = match fresh {
+            Some(u) if u.active => (u.username, u.name, u.role),
+            // Учётка отключена — токен под ней больше не пускаем.
+            Some(_) => return None,
+            // Встроенные аккаунты строки в БД не имеют: остаётся снимок.
+            None => (t.username, t.owner_name, t.role),
+        };
         Some(AuthUser {
             uid: t.user_id,
-            sub: t.username,
-            name: t.owner_name,
-            role: Role::new(t.role),
+            sub,
+            name,
+            role: Role::new(role),
             model,
         })
     }
