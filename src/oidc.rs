@@ -393,9 +393,14 @@ pub async fn callback(
     // Логин сменился — двигаем за человеком чужие данные, подписанные логином
     // (уведомления и т.п.). Свои таблицы auth перенёс уже сам, в хранилище.
     if let Some(prev) = renamed_from {
-        let moved = svod_kernel::authorship::reassign(&cx.platform, prev.clone(), lu.username.clone()).await;
+        let moved =
+            svod_kernel::authorship::reassign(&cx.platform, prev.clone(), lu.username.clone())
+                .await;
         if moved > 0 {
-            tracing::info!("ЕЛК: перенесено записей {moved} с логина {prev} на {}", lu.username);
+            tracing::info!(
+                "ЕЛК: перенесено записей {moved} с логина {prev} на {}",
+                lu.username
+            );
         }
         // Личность в API-токенах — снимок на момент их создания, и он остаётся
         // со старым логином: `/me` по токену показывал бы прежнее имя, тогда

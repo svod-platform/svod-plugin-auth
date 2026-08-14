@@ -19,8 +19,8 @@ use svod_kernel::storage::{PgPool, Storage, internal};
 
 use crate::store::{
     ApiToken, ApiTokenNew, ApiTokenRepo, LocalUser, LocalUserAuth, LocalUserNew, LoginEvent,
-    LoginEventNew, LoginEventRepo, OidcGrantRepo, OidcRoleGrant, OidcRoleGrantNew, RegistrationRepo,
-    RegistrationToken, RegistrationTokenNew, TotpRepo, UserRepo, UserTotp,
+    LoginEventNew, LoginEventRepo, OidcGrantRepo, OidcRoleGrant, OidcRoleGrantNew,
+    RegistrationRepo, RegistrationToken, RegistrationTokenNew, TotpRepo, UserRepo, UserTotp,
 };
 
 diesel::table! {
@@ -1014,11 +1014,7 @@ impl ApiTokenRepo for PgAuth {
         Ok(n as u64)
     }
 
-    async fn touch_api_token(
-        &self,
-        id: Uuid,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> ApiResult<()> {
+    async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
         diesel::update(api_tokens::table)
             .filter(api_tokens::id.eq(id))
@@ -1138,9 +1134,7 @@ impl UserRepo for MemAuth {
         // Примирение по email: логин не совпал — подхватываем перенесённую запись с
         // той же почтой, присваивая настоящий `preferred_username` (id/роль сохраняем).
         if let Some(e) = email.map(str::trim).filter(|e| !e.is_empty())
-            && let Some((u, _)) = g
-                .iter_mut()
-                .find(|(u, _)| u.email.as_deref() == Some(e))
+            && let Some((u, _)) = g.iter_mut().find(|(u, _)| u.email.as_deref() == Some(e))
         {
             let prev = u.username.clone();
             u.username = username.to_string();
@@ -1528,12 +1522,14 @@ impl ApiTokenRepo for MemAuth {
         Ok(n)
     }
 
-    async fn touch_api_token(
-        &self,
-        id: Uuid,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> ApiResult<()> {
-        if let Some(t) = self.api_tokens.write().unwrap().iter_mut().find(|t| t.id == id) {
+    async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
+        if let Some(t) = self
+            .api_tokens
+            .write()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t.id == id)
+        {
             t.last_used_at = Some(at);
         }
         Ok(())

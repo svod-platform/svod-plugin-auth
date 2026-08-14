@@ -46,13 +46,13 @@ fn expires_from(spec: Option<&str>) -> ApiResult<Option<chrono::DateTime<chrono:
     match spec.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) => {
-            let days: i64 = s
-                .strip_suffix('d')
-                .unwrap_or(s)
-                .parse()
-                .map_err(|_| AppError::BadRequest("expires_in: ожидается число дней, напр. 90d".into()))?;
+            let days: i64 = s.strip_suffix('d').unwrap_or(s).parse().map_err(|_| {
+                AppError::BadRequest("expires_in: ожидается число дней, напр. 90d".into())
+            })?;
             if days <= 0 {
-                return Err(AppError::BadRequest("expires_in: срок должен быть положительным".into()));
+                return Err(AppError::BadRequest(
+                    "expires_in: срок должен быть положительным".into(),
+                ));
             }
             Ok(Some(chrono::Utc::now() + chrono::Duration::days(days)))
         }

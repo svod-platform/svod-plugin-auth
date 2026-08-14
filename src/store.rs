@@ -302,11 +302,7 @@ pub trait ApiTokenRepo: Send + Sync {
         role: &str,
     ) -> ApiResult<u64>;
     /// Отметить факт использования токена.
-    async fn touch_api_token(
-        &self,
-        id: Uuid,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> ApiResult<()>;
+    async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()>;
 }
 
 svod_kernel::port!(dyn UserRepo, "UserRepo");
