@@ -228,6 +228,48 @@ pub struct UserInfo {
     pub avatar_url: Option<String>,
 }
 
+/// Роль продукта в справочнике для клиента: машинный идентификатор и подписи.
+///
+/// Состав ролей объявляет продукт (`RoleModel`), и до этого справочника
+/// клиент его не знал: оболочка держала свой список из пяти ролей реестра ИИ
+/// и всё незнакомое подписывала «Читатель» — руководитель проекта в
+/// Репозитории (самая массовая роль 1.0, 518 назначений) видел себя читателем.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleInfo {
+    /// Идентификатор роли — он же приходит в `/me` и в адресатах событий.
+    pub id: String,
+    pub label_ru: String,
+    pub label_en: String,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/roles", tag = "auth",
+    description = "Состав ролей этой установки: идентификаторы и подписи.",
+    responses((status = 200, body = [RoleInfo]))
+)]
+pub async fn roles(
+    axum::extract::State(_cx): axum::extract::State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+) -> Json<Vec<RoleInfo>> {
+    // Справочник открыт всем, включая гостя: подписи ролей не тайна, а экрану
+    // входа и админке они нужны до того, как человек вошёл.
+    let Some(model) = user.model.as_deref() else {
+        return Json(Vec::new());
+    };
+    Json(
+        model
+            .roles
+            .iter()
+            .map(|r| RoleInfo {
+                id: r.id.to_string(),
+                label_ru: r.label_ru.to_string(),
+                label_en: r.label_en.to_string(),
+            })
+            .collect(),
+    )
+}
+
 /// Ответ входа: либо пользователь (вход завершён), либо требование второго фактора.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]

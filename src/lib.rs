@@ -205,6 +205,7 @@ impl Plugin for AuthPlugin {
             .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
             .route("/me/avatar", put(handlers::set_my_avatar))
+            .route("/roles", get(handlers::roles))
             .route("/users", get(handlers::users))
             .route("/users/{username}", get(handlers::user_profile))
             .route(
