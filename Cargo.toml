@@ -22,6 +22,9 @@ serde_json = "1"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
+# Разбор IANA-имён поясов (Europe/Moscow): проверяем то, что пришло из браузера,
+# на входе — чтобы мусор не осел в базе и не превратился молча в чужой календарь.
+chrono-tz = "0.10"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 reqwest = { version = "0.13", default-features = false, features = [
 	"json",

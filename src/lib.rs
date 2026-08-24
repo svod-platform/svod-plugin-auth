@@ -168,6 +168,14 @@ impl Plugin for AuthPlugin {
         // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
         // реестр рядом со своими портами — раньше он лежал в глобальном
         // провайдере, и второе приложение перетирало справочник первого.
+        // Резолвер Bearer-токенов провайдера входа: под ним в API ходят внешние
+        // клиенты OAuth (ChatGPT и подобные) — каждый под своей учёткой, а не
+        // под общим API-токеном администратора.
+        platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(std::sync::Arc::new(
+            oidc::BearerResolver {
+                users: platform.require::<dyn store::UserRepo>(),
+            },
+        ));
         platform.provide::<dyn svod_kernel::directory::Directory>(std::sync::Arc::new(
             AccountsDirectory {
                 users: platform.require::<dyn store::UserRepo>(),
@@ -206,6 +214,7 @@ impl Plugin for AuthPlugin {
             .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
             .route("/me/avatar", put(handlers::set_my_avatar))
+            .route("/me/timezone", put(handlers::set_my_timezone))
             .route("/users", get(handlers::users))
             .route("/users/{username}", get(handlers::user_profile))
             .route(
@@ -321,6 +330,7 @@ impl svod_kernel::directory::Directory for AccountsDirectory {
                         email: u.email,
                         role: u.role,
                         avatar_url: u.avatar_url,
+                        timezone: u.timezone,
                     }),
             );
         }

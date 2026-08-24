@@ -226,6 +226,13 @@ pub struct UserInfo {
     /// Аватар (ключ/URL в общем хранилище); None — фронт рисует инициалы.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    /// Часовой пояс (IANA), как он записан в учётке. Пусто — не задан.
+    ///
+    /// Отдаём наружу, чтобы браузер понимал: сообщать ли серверу свой
+    /// определённый пояс. Иначе выбор, сделанный на одном устройстве, затирался
+    /// бы определением с другого.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 /// Ответ входа: либо пользователь (вход завершён), либо требование второго фактора.
@@ -284,6 +291,7 @@ fn info_av(
         role: role.key().into(),
         email: email.filter(|e| !e.trim().is_empty()),
         avatar_url: avatar_url.filter(|a| !a.trim().is_empty()),
+        timezone: None,
     }
 }
 
@@ -304,6 +312,8 @@ pub fn directory_entries() -> Vec<svod_kernel::directory::DirectoryEntry> {
             role: a.role.key().to_string(),
             // Встроенные аккаунты аватаров не имеют.
             avatar_url: None,
+            // И пояса тоже: это служебные учётки, сроки им не напоминают.
+            timezone: None,
         })
         .collect()
 }
@@ -908,24 +918,21 @@ pub async fn me(
     };
     // Email/аватар: встроенные аккаунты — из справочника (аватара нет),
     // локальные — из БД по логину (одним проходом).
-    let (email, avatar) = match email_of(&user.sub) {
-        Some(e) => (Some(e), None),
+    // Пояс — оттуда же: браузер по нему решает, сообщать ли свой определённый.
+    let (email, avatar, tz) = match email_of(&user.sub) {
+        Some(e) => (Some(e), None, None),
         None => cx
             .users
             .list_local_users()
             .await
             .ok()
             .and_then(|us| us.into_iter().find(|u| u.username == user.sub))
-            .map(|u| (u.email, u.avatar_url))
-            .unwrap_or((None, None)),
+            .map(|u| (u.email, u.avatar_url, u.timezone))
+            .unwrap_or((None, None, None)),
     };
-    Ok(Json(info_av(
-        &user.sub,
-        &user.name,
-        user.role.clone(),
-        email,
-        avatar,
-    )))
+    let mut info = info_av(&user.sub, &user.name, user.role.clone(), email, avatar);
+    info.timezone = tz.filter(|z| !z.trim().is_empty());
+    Ok(Json(info))
 }
 
 /// Справочник учёток (для выбора при выдаче персонального доступа и т.п.).
@@ -950,6 +957,8 @@ pub async fn users(
                 role: u.role,
                 email: u.email.filter(|e| !e.trim().is_empty()),
                 avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
+                // Чужой пояс в общем списке не нужен и наружу не идёт.
+                timezone: None,
             });
         }
     }
@@ -990,9 +999,59 @@ pub async fn user_profile(
             role: u.role,
             email: u.email.filter(|e| !e.trim().is_empty()),
             avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
+            timezone: None,
         }));
     }
     Err(AppError::NotFound)
+}
+
+/// Тело запроса смены собственного часового пояса.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeZoneRequest {
+    /// IANA-имя пояса (`Europe/Moscow`). Пусто/None — снять, считать по умолчанию.
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+/// Задать/снять свой часовой пояс.
+///
+/// Пояс нужен НЕ экрану — экран и так знает пояс устройства. Он нужен фоновым
+/// работам: напоминания о сроках считают календарные сутки («срок завтра»), а
+/// календарь у каждого свой. Пока пояс жил только в localStorage браузера,
+/// обход мерил всех одним сдвигом.
+#[utoipa::path(
+    put, path = "/api/v1/me/timezone", tag = "auth",
+    description = "Задать/снять свой часовой пояс (IANA).",
+    request_body = TimeZoneRequest,
+    responses((status = 200), (status = 400), (status = 401))
+)]
+pub async fn set_my_timezone(
+    State(cx): State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<TimeZoneRequest>,
+) -> ApiResult<axum::http::StatusCode> {
+    if user.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    let id = uuid::Uuid::parse_str(&user.uid)
+        .map_err(|_| AppError::BadRequest("пояс доступен только локальным учёткам".into()))?;
+    let tz = req
+        .timezone
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Проверяем ЗДЕСЬ, а не при чтении: строка приходит из браузера, и мусор в
+    // базе потом молча превратится в «пояс по умолчанию» у конкретного человека
+    // — то есть в неверные слова «сегодня»/«завтра», причём только у него.
+    if let Some(z) = &tz {
+        if z.parse::<chrono_tz::Tz>().is_err() {
+            return Err(AppError::BadRequest(format!("неизвестный часовой пояс: {z}")));
+        }
+    }
+    if !cx.users.set_local_user_timezone(id, tz).await? {
+        return Err(AppError::NotFound);
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// Тело запроса смены собственного аватара.

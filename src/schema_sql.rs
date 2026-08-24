@@ -119,6 +119,17 @@ CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
         "2026-08-08-000000_local_users_avatar",
         "ALTER TABLE local_users ADD COLUMN IF NOT EXISTS avatar_url text;",
     ),
+    // Часовой пояс человека (IANA, напр. Europe/Moscow). Nullable — у старых
+    // учёток его нет, тогда считаем по умолчанию сервера.
+    //
+    // Зачем поясу жить НА СЕРВЕРЕ, а не только на экране: напоминания о сроках
+    // считают КАЛЕНДАРНЫЕ сутки («срок сегодня», «срок завтра»), а календарь у
+    // каждого свой. Пока пояс лежал в localStorage браузера, обход мерил всех
+    // одним сдвигом — и у тех, кто не в нём, слова расходились с их же датой.
+    Migration::new(
+        "2026-08-22-000000_local_users_timezone",
+        "ALTER TABLE local_users ADD COLUMN IF NOT EXISTS timezone text;",
+    ),
     // Пометка «унаследованный» токен: перенесён из прежней системы. Работает,
     // но в интерфейсе просит ротацию; после ротации заменяется нативным.
     Migration::new(

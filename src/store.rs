@@ -71,6 +71,8 @@ pub struct LocalUser {
     pub source: String,
     /// Аватар: ключ/URL картинки в общем хранилище (`/api/v1/uploads/…`). None — нет.
     pub avatar_url: Option<String>,
+    /// Часовой пояс (IANA). None — не задан, считаем по умолчанию сервера.
+    pub timezone: Option<String>,
 }
 
 /// Данные для проверки входа локального пользователя (с хэшем пароля).
@@ -170,6 +172,9 @@ pub trait UserRepo: Send + Sync {
     async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool>;
     /// Установить/снять аватар (ключ/URL картинки). true — если пользователь найден.
     async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool>;
+
+    /// Задать часовой пояс (IANA) или снять (None).
+    async fn set_local_user_timezone(&self, id: Uuid, timezone: Option<String>) -> ApiResult<bool>;
     /// Удалить локального пользователя. true — если был.
     async fn delete_local_user(&self, id: Uuid) -> ApiResult<bool>;
 }

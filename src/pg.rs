@@ -36,6 +36,7 @@ local_users (id) {
     created_by -> Text,
     source -> Text,
     avatar_url -> Nullable<Text>,
+    timezone -> Nullable<Text>,
 }
 }
 
@@ -129,6 +130,7 @@ struct LocalUserRow {
     created_by: String,
     source: String,
     avatar_url: Option<String>,
+    timezone: Option<String>,
 }
 
 #[derive(Insertable)]
@@ -157,6 +159,7 @@ impl From<LocalUserRow> for LocalUser {
             created_by: r.created_by,
             source: r.source,
             avatar_url: r.avatar_url,
+            timezone: r.timezone,
         }
     }
 }
@@ -621,6 +624,16 @@ impl UserRepo for PgAuth {
         let mut conn = self.pool.get().await.map_err(internal)?;
         let n = diesel::update(local_users::table.find(id))
             .set(local_users::avatar_url.eq(avatar_url))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n > 0)
+    }
+
+    async fn set_local_user_timezone(&self, id: Uuid, timezone: Option<String>) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(local_users::table.find(id))
+            .set(local_users::timezone.eq(timezone))
             .execute(&mut *conn)
             .await
             .map_err(internal)?;
@@ -1147,6 +1160,7 @@ impl UserRepo for MemAuth {
             created_by: u.created_by,
             source: "local".into(),
             avatar_url: None,
+            timezone: None,
         };
         g.push((rec.clone(), u.password_hash));
         Ok(rec)
@@ -1204,6 +1218,7 @@ impl UserRepo for MemAuth {
             created_by: "oidc".into(),
             source: "oidc".into(),
             avatar_url: None,
+            timezone: None,
         };
         g.push((rec.clone(), String::new()));
         Ok((rec, None))
@@ -1243,6 +1258,15 @@ impl UserRepo for MemAuth {
         let mut g = self.local_users.write().unwrap();
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
             u.avatar_url = avatar_url;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn set_local_user_timezone(&self, id: Uuid, timezone: Option<String>) -> ApiResult<bool> {
+        let mut g = self.local_users.write().unwrap();
+        if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
+            u.timezone = timezone;
             return Ok(true);
         }
         Ok(false)
@@ -1595,6 +1619,7 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
                 created_by: "seed".into(),
                 source: source.into(),
                 avatar_url: None,
+                timezone: None,
             },
             String::new(),
         )

@@ -19,6 +19,7 @@ pub struct OidcConfig {
 }
 
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -523,4 +524,207 @@ async fn validate_id_token(
         return Err(anyhow::anyhow!("nonce не совпал"));
     }
     Ok(data.claims)
+}
+
+// ── Bearer-токены OAuth: доступ для внешних клиентов (ChatGPT и подобные) ────
+//
+// Зачем. Клиенты вроде ChatGPT ходят в MCP по OAuth: человек входит под собой,
+// клиент получает access-token и шлёт его в `Authorization: Bearer`. До сих пор
+// такой токен у нас не принимался, и единственным способом дать доступ было
+// выдать API-токен — общий, под одной учёткой. Двое людей в двух чатах работали
+// бы правами `badlord` (админ), и в журнале обе сессии выглядели бы одинаково.
+//
+// ЧТО ЗДЕСЬ ПРОВЕРЯЕТСЯ И ПОЧЕМУ ИМЕННО ЭТО:
+//
+// 1. Подпись по JWKS издателя. Алгоритм ЗАДАЁМ САМИ (RS256), а не берём из
+//    заголовка токена: иначе подделыватель объявит `alg: none` или подсунет
+//    HS256, где нашим «ключом» окажется публичный ключ, который он и так знает.
+// 2. Издатель. Токен чужого realm-а нам никто.
+// 3. Срок. Проверяет `Validation` по `exp`.
+// 4. ЧЕЛОВЕК ДОЛЖЕН БЫТЬ У НАС. Это главное ограничение, и оно не техническое,
+//    а по смыслу: у Keycloak включена динамическая регистрация клиентов, то есть
+//    выпустить токен нашего realm-а может кто угодно, кого туда пустят. Проверки
+//    подписи мало. Пускаем только тех, у кого есть активная локальная учётка, —
+//    сейчас это девять человек. Незнакомец с технически валидным токеном
+//    остаётся гостем.
+//
+// Права берутся из НАШЕЙ учётки, а не из ролей в токене: роли в Keycloak
+// принадлежат Keycloak, а кто у нас менеджер — знаем мы.
+
+/// Сколько держим ключи издателя. Ходить за JWKS на каждый запрос нельзя: это
+/// сетевой вызов на каждый вызов API. Час — компромисс: ротация ключей у
+/// Keycloak редка, а неизвестный `kid` мы всё равно перечитываем сразу.
+const JWKS_TTL: Duration = Duration::from_secs(3600);
+
+static JWKS_CACHE: RwLock<Option<(std::time::Instant, Arc<Vec<Jwk>>)>> = RwLock::new(None);
+
+#[derive(Deserialize)]
+struct AccessClaims {
+    /// Логин человека у провайдера. Ему должен соответствовать наш `username`.
+    preferred_username: Option<String>,
+    /// Запасной вариант, если провайдер не отдал логин.
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// Ключи издателя: из памяти, если свежие. `force` — перечитать не глядя на срок
+/// (зовём, когда `kid` из токена не нашёлся: скорее всего, ключи повернули).
+async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
+    if !force
+        && let Ok(g) = JWKS_CACHE.read()
+        && let Some((взято, keys)) = g.as_ref()
+        && взято.elapsed() < JWKS_TTL
+    {
+        return Some(keys.clone());
+    }
+    let jwks: Jwks = rt.http.get(&rt.jwks_uri).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+    let keys = Arc::new(jwks.keys);
+    if let Ok(mut g) = JWKS_CACHE.write() {
+        *g = Some((std::time::Instant::now(), keys.clone()));
+    }
+    Some(keys)
+}
+
+/// Проверить access-token и достать из него логин. `None` — токен не наш.
+async fn verify_access_token(rt: &Runtime, token: &str) -> Option<AccessClaims> {
+    let header = jsonwebtoken::decode_header(token).ok()?;
+    let kid = header.kid?;
+    // Сначала из памяти; не нашли ключ — перечитываем и пробуем ещё раз.
+    let mut keys = jwks_keys(rt, false).await?;
+    if !keys.iter().any(|k| k.kid.as_deref() == Some(&kid)) {
+        keys = jwks_keys(rt, true).await?;
+    }
+    let key = keys.iter().find(|k| k.kid.as_deref() == Some(&kid))?;
+    let dk = DecodingKey::from_rsa_components(&key.n, &key.e).ok()?;
+
+    // Алгоритм наш, не из токена. Аудиторию не сверяем: клиенты регистрируются
+    // динамически, их идентификаторы заранее неизвестны, и требование `aud`
+    // просто закрыло бы вход всем. Роль ограничителя здесь играет проверка, что
+    // человек есть в наших учётках, — см. вводный комментарий.
+    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer)).ok().map(|d| d.claims)
+}
+
+/// Правила проверки токена — отдельно, чтобы их можно было прочитать и проверить
+/// тестом, а не выискивать среди сетевых вызовов.
+fn validation(issuer: &str) -> Validation {
+    let mut val = Validation::new(Algorithm::RS256);
+    val.set_issuer(&[issuer]);
+    val.validate_aud = false;
+    val
+}
+
+/// Резолвер Bearer-токенов провайдера для ядра.
+pub struct BearerResolver {
+    pub users: Arc<dyn crate::store::UserRepo>,
+}
+
+#[async_trait::async_trait]
+impl svod_kernel::session::OidcTokenResolver for BearerResolver {
+    async fn resolve(
+        &self,
+        bearer: &str,
+        model: Option<Arc<svod_kernel::authz::RoleModel>>,
+    ) -> Option<svod_kernel::domain::access::AuthUser> {
+        // Похоже ли это вообще на JWT: три части через точку. Дешёвая отсечка,
+        // чтобы не дёргать разбор на каждой опечатке в заголовке.
+        if bearer.split('.').count() != 3 {
+            return None;
+        }
+        let rt = rt()?;
+        let claims = verify_access_token(&rt, bearer).await?;
+        let логин = claims.preferred_username.or(claims.email)?;
+
+        identity_of(self.users.as_ref(), &логин, model).await
+    }
+}
+
+/// Логин от провайдера → наша личность. Вынесено из резолвера, потому что это и
+/// есть решающее правило доступа: чужой человек с валидной подписью нам никто.
+async fn identity_of(
+    users: &dyn crate::store::UserRepo,
+    логин: &str,
+    model: Option<Arc<svod_kernel::authz::RoleModel>>,
+) -> Option<svod_kernel::domain::access::AuthUser> {
+    // Учёток у нас девять, поэтому перебор списка дешевле отдельной ручки в
+    // хранилище. Появятся сотни — завести поиск по логину в UserRepo.
+    let u = users
+        .list_local_users()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|u| u.username == логин)?;
+    // Отключённая учётка не пускается: иначе отобранный доступ живёт ровно
+    // столько, сколько не истёк выданный провайдером токен.
+    if !u.active {
+        return None;
+    }
+    Some(svod_kernel::domain::access::AuthUser {
+        uid: u.id.to_string(),
+        sub: u.username,
+        name: u.name,
+        role: svod_kernel::domain::access::Role::new(u.role),
+        model,
+    })
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+    use crate::pg::MemAuth;
+    use crate::store::{LocalUserNew, UserRepo};
+
+    async fn хранилище(username: &str, role: &str, active: bool) -> MemAuth {
+        let m = MemAuth::default();
+        let u = m
+            .create_local_user(LocalUserNew {
+                username: username.into(),
+                name: "Человек".into(),
+                email: None,
+                role: role.into(),
+                password_hash: String::new(),
+                created_by: "тест".into(),
+            })
+            .await
+            .unwrap();
+        if !active {
+            m.update_local_user(u.id, u.username.clone(), u.name.clone(), None, u.role.clone(), false)
+                .await
+                .unwrap();
+        }
+        m
+    }
+
+    /// Алгоритм задаём мы, а не токен. Иначе подделыватель объявит `alg: none`
+    /// либо HS256, где «ключом» станет публичный ключ, известный всем.
+    #[test]
+    fn алгоритм_и_издатель_заданы_нами() {
+        let v = validation("https://auth.example/realms/x");
+        assert!(v.algorithms.contains(&Algorithm::RS256));
+        assert_eq!(v.algorithms.len(), 1, "ровно один алгоритм, без выбора");
+        assert!(!v.validate_aud, "аудиторию не сверяем: клиенты регистрируются динамически");
+        assert!(v.iss.is_some(), "издатель обязан проверяться");
+    }
+
+    /// Главное ограничение: пускаем только своих. Провайдер может выдать токен
+    /// кому угодно из своего каталога — у нас работают девять человек.
+    #[tokio::test]
+    async fn чужого_человека_не_пускаем() {
+        let m = хранилище("badlord", "admin", true).await;
+        assert!(identity_of(&m, "посторонний", None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn своего_пускаем_с_его_ролью() {
+        let m = хранилище("h.salekh", "manager", true).await;
+        let u = identity_of(&m, "h.salekh", None).await.expect("должен пройти");
+        assert_eq!(u.sub, "h.salekh");
+        assert_eq!(u.role.key(), "manager", "роль берём из НАШЕЙ учётки, а не из токена");
+    }
+
+    /// Отключённая учётка не должна жить до истечения чужого токена.
+    #[tokio::test]
+    async fn отключённая_учётка_не_пускается() {
+        let m = хранилище("уволенный", "employee", false).await;
+        assert!(identity_of(&m, "уволенный", None).await.is_none());
+    }
 }
