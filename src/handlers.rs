@@ -1049,12 +1049,12 @@ pub async fn set_my_timezone(
     // Проверяем ЗДЕСЬ, а не при чтении: строка приходит из браузера, и мусор в
     // базе потом молча превратится в «пояс по умолчанию» у конкретного человека
     // — то есть в неверные слова «сегодня»/«завтра», причём только у него.
-    if let Some(z) = &tz {
-        if z.parse::<chrono_tz::Tz>().is_err() {
-            return Err(AppError::BadRequest(format!(
-                "неизвестный часовой пояс: {z}"
-            )));
-        }
+    if let Some(z) = &tz
+        && z.parse::<chrono_tz::Tz>().is_err()
+    {
+        return Err(AppError::BadRequest(format!(
+            "неизвестный часовой пояс: {z}"
+        )));
     }
     if !cx.users.set_local_user_timezone(id, tz).await? {
         return Err(AppError::NotFound);
