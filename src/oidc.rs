@@ -394,9 +394,14 @@ pub async fn callback(
     // Логин сменился — двигаем за человеком чужие данные, подписанные логином
     // (уведомления и т.п.). Свои таблицы auth перенёс уже сам, в хранилище.
     if let Some(prev) = renamed_from {
-        let moved = svod_kernel::authorship::reassign(&cx.platform, prev.clone(), lu.username.clone()).await;
+        let moved =
+            svod_kernel::authorship::reassign(&cx.platform, prev.clone(), lu.username.clone())
+                .await;
         if moved > 0 {
-            tracing::info!("ЕЛК: перенесено записей {moved} с логина {prev} на {}", lu.username);
+            tracing::info!(
+                "ЕЛК: перенесено записей {moved} с логина {prev} на {}",
+                lu.username
+            );
         }
         // Личность в API-токенах — снимок на момент их создания, и он остаётся
         // со старым логином: `/me` по токену показывал бы прежнее имя, тогда
@@ -577,7 +582,17 @@ async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
     {
         return Some(keys.clone());
     }
-    let jwks: Jwks = rt.http.get(&rt.jwks_uri).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+    let jwks: Jwks = rt
+        .http
+        .get(&rt.jwks_uri)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
     let keys = Arc::new(jwks.keys);
     if let Ok(mut g) = JWKS_CACHE.write() {
         *g = Some((std::time::Instant::now(), keys.clone()));
@@ -601,7 +616,9 @@ async fn verify_access_token(rt: &Runtime, token: &str) -> Option<AccessClaims> 
     // динамически, их идентификаторы заранее неизвестны, и требование `aud`
     // просто закрыло бы вход всем. Роль ограничителя здесь играет проверка, что
     // человек есть в наших учётках, — см. вводный комментарий.
-    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer)).ok().map(|d| d.claims)
+    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer))
+        .ok()
+        .map(|d| d.claims)
 }
 
 /// Правила проверки токена — отдельно, чтобы их можно было прочитать и проверить
@@ -687,9 +704,16 @@ mod bearer_tests {
             .await
             .unwrap();
         if !active {
-            m.update_local_user(u.id, u.username.clone(), u.name.clone(), None, u.role.clone(), false)
-                .await
-                .unwrap();
+            m.update_local_user(
+                u.id,
+                u.username.clone(),
+                u.name.clone(),
+                None,
+                u.role.clone(),
+                false,
+            )
+            .await
+            .unwrap();
         }
         m
     }
@@ -701,7 +725,10 @@ mod bearer_tests {
         let v = validation("https://auth.example/realms/x");
         assert!(v.algorithms.contains(&Algorithm::RS256));
         assert_eq!(v.algorithms.len(), 1, "ровно один алгоритм, без выбора");
-        assert!(!v.validate_aud, "аудиторию не сверяем: клиенты регистрируются динамически");
+        assert!(
+            !v.validate_aud,
+            "аудиторию не сверяем: клиенты регистрируются динамически"
+        );
         assert!(v.iss.is_some(), "издатель обязан проверяться");
     }
 
@@ -716,9 +743,15 @@ mod bearer_tests {
     #[tokio::test]
     async fn своего_пускаем_с_его_ролью() {
         let m = хранилище("h.salekh", "manager", true).await;
-        let u = identity_of(&m, "h.salekh", None).await.expect("должен пройти");
+        let u = identity_of(&m, "h.salekh", None)
+            .await
+            .expect("должен пройти");
         assert_eq!(u.sub, "h.salekh");
-        assert_eq!(u.role.key(), "manager", "роль берём из НАШЕЙ учётки, а не из токена");
+        assert_eq!(
+            u.role.key(),
+            "manager",
+            "роль берём из НАШЕЙ учётки, а не из токена"
+        );
     }
 
     /// Отключённая учётка не должна жить до истечения чужого токена.

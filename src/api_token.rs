@@ -46,13 +46,13 @@ fn expires_from(spec: Option<&str>) -> ApiResult<Option<chrono::DateTime<chrono:
     match spec.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) => {
-            let days: i64 = s
-                .strip_suffix('d')
-                .unwrap_or(s)
-                .parse()
-                .map_err(|_| AppError::BadRequest("expires_in: ожидается число дней, напр. 90d".into()))?;
+            let days: i64 = s.strip_suffix('d').unwrap_or(s).parse().map_err(|_| {
+                AppError::BadRequest("expires_in: ожидается число дней, напр. 90d".into())
+            })?;
             if days <= 0 {
-                return Err(AppError::BadRequest("expires_in: срок должен быть положительным".into()));
+                return Err(AppError::BadRequest(
+                    "expires_in: срок должен быть положительным".into(),
+                ));
             }
             Ok(Some(chrono::Utc::now() + chrono::Duration::days(days)))
         }
@@ -310,7 +310,12 @@ impl ApiTokenResolver for TokenResolver {
         // `/notifications` (ключ — логин) отдавал пустой список тому же
         // человеку. Роль тоже обновляем: понижение в правах должно доходить до
         // выданных токенов, иначе отобранный доступ живёт до отзыва токена.
-        let fresh = self.users.find_local_user_by_uid(&t.user_id).await.ok().flatten();
+        let fresh = self
+            .users
+            .find_local_user_by_uid(&t.user_id)
+            .await
+            .ok()
+            .flatten();
         let (sub, name, role) = match fresh {
             Some(u) if u.active => (u.username, u.name, u.role),
             // Учётка отключена — токен под ней больше не пускаем.

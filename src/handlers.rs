@@ -437,7 +437,12 @@ pub async fn login(
         && u.active
         && password_auth::verify_password(&req.password, &u.password_hash).is_ok()
     {
-        Some((u.id.to_string(), u.username, u.name, Role::new(u.role.clone())))
+        Some((
+            u.id.to_string(),
+            u.username,
+            u.name,
+            Role::new(u.role.clone()),
+        ))
     } else {
         None
     };
@@ -564,9 +569,7 @@ async fn resolve_identity(cx: &AuthCtx, username: &str) -> Option<(String, Strin
         return Some((username.to_string(), acc.name.clone(), acc.role.clone()));
     }
     match cx.users.find_local_user_auth(username).await {
-        Ok(Some(u)) if u.active => {
-            Some((u.id.to_string(), u.name, Role::new(u.role.clone())))
-        }
+        Ok(Some(u)) if u.active => Some((u.id.to_string(), u.name, Role::new(u.role.clone()))),
         _ => None,
     }
 }
@@ -831,7 +834,10 @@ pub async fn register(
         Ok(u) => {
             let uid = u.id.to_string();
             let cookie = session_cookie(cx.session.as_ref(), &uid, &username, &name, role.clone());
-            Ok((jar.add(cookie), Json(info(&username, &name, role, email_of(&username)))))
+            Ok((
+                jar.add(cookie),
+                Json(info(&username, &name, role, email_of(&username))),
+            ))
         }
         Err(e) => {
             // Логин занят / иная ошибка — освобождаем токен, чтобы ссылка не «сгорела».
@@ -1045,7 +1051,9 @@ pub async fn set_my_timezone(
     // — то есть в неверные слова «сегодня»/«завтра», причём только у него.
     if let Some(z) = &tz {
         if z.parse::<chrono_tz::Tz>().is_err() {
-            return Err(AppError::BadRequest(format!("неизвестный часовой пояс: {z}")));
+            return Err(AppError::BadRequest(format!(
+                "неизвестный часовой пояс: {z}"
+            )));
         }
     }
     if !cx.users.set_local_user_timezone(id, tz).await? {
@@ -1090,11 +1098,12 @@ pub async fn set_my_avatar(
     if !cx.users.set_local_user_avatar(id, avatar.clone()).await? {
         return Err(AppError::NotFound);
     }
-    let email = cx.users.list_local_users().await.ok().and_then(|us| {
-        us.into_iter()
-            .find(|u| u.id == id)
-            .and_then(|u| u.email)
-    });
+    let email = cx
+        .users
+        .list_local_users()
+        .await
+        .ok()
+        .and_then(|us| us.into_iter().find(|u| u.id == id).and_then(|u| u.email));
     Ok(Json(info_av(
         &user.sub,
         &user.name,
