@@ -215,6 +215,7 @@ impl Plugin for AuthPlugin {
             .route("/me", get(handlers::me))
             .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/me/timezone", put(handlers::set_my_timezone))
+            .route("/roles", get(handlers::roles))
             .route("/users", get(handlers::users))
             .route("/users/{username}", get(handlers::user_profile))
             .route(
