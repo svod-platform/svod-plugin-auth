@@ -131,6 +131,12 @@ pub async fn init(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool) 
         }
         Some(cfg) => build_runtime(cfg, secret).await,
     };
+    if rt.is_some() && bearer_audience().is_empty() {
+        tracing::warn!(
+            "Bearer-токены провайдера принимаются без проверки адресата: \
+             задайте {АДРЕСАТ}, чтобы не пускать токены чужих приложений realm-а"
+        );
+    }
     *RT.write().unwrap() = rt.map(Arc::new);
 }
 
@@ -546,15 +552,38 @@ async fn validate_id_token(
 //    HS256, где нашим «ключом» окажется публичный ключ, который он и так знает.
 // 2. Издатель. Токен чужого realm-а нам никто.
 // 3. Срок. Проверяет `Validation` по `exp`.
-// 4. ЧЕЛОВЕК ДОЛЖЕН БЫТЬ У НАС. Это главное ограничение, и оно не техническое,
-//    а по смыслу: у Keycloak включена динамическая регистрация клиентов, то есть
-//    выпустить токен нашего realm-а может кто угодно, кого туда пустят. Проверки
-//    подписи мало. Пускаем только тех, у кого есть активная локальная учётка, —
-//    сейчас это девять человек. Незнакомец с технически валидным токеном
-//    остаётся гостем.
+// 4. Адресат (`aud`), если задан `OIDC_BEARER_AUDIENCE`. Без этой проверки
+//    годится токен, выданный ЛЮБОМУ приложению того же realm-а: человек вошёл
+//    в соседний сервис, а его токен открывает и нас. Настройка, а не правило по
+//    умолчанию: пока клиенты регистрировались динамически, адресат заранее не
+//    был известен, и продукты платформы, которые на это опираются, не должны
+//    потерять вход с обновлением плагина.
+// 5. ЧЕЛОВЕК ДОЛЖЕН БЫТЬ У НАС. Это главное ограничение, и оно не техническое,
+//    а по смыслу: токен нашего realm-а может получить кто угодно, кого туда
+//    пустят. Проверки подписи мало. Пускаем только тех, у кого есть активная
+//    локальная учётка. Незнакомец с технически валидным токеном остаётся гостем.
 //
 // Права берутся из НАШЕЙ учётки, а не из ролей в токене: роли в Keycloak
 // принадлежат Keycloak, а кто у нас менеджер — знаем мы.
+
+/// Кому должен быть выдан Bearer-токен провайдера: значения `aud` через запятую.
+/// Для MCP это адрес ресурса из его метаданных (RFC 9728), например
+/// `https://mcp.example.ru/mcp`; в Keycloak его кладёт в токен audience-mapper
+/// клиента.
+const АДРЕСАТ: &str = "OIDC_BEARER_AUDIENCE";
+
+fn bearer_audience() -> Vec<String> {
+    разобрать_адресатов(svod_kernel::config::str_var(АДРЕСАТ).as_deref())
+}
+
+fn разобрать_адресатов(v: Option<&str>) -> Vec<String> {
+    v.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
 
 /// Сколько держим ключи издателя. Ходить за JWKS на каждый запрос нельзя: это
 /// сетевой вызов на каждый вызов API. Час — компромисс: ротация ключей у
@@ -612,21 +641,22 @@ async fn verify_access_token(rt: &Runtime, token: &str) -> Option<AccessClaims> 
     let key = keys.iter().find(|k| k.kid.as_deref() == Some(&kid))?;
     let dk = DecodingKey::from_rsa_components(&key.n, &key.e).ok()?;
 
-    // Алгоритм наш, не из токена. Аудиторию не сверяем: клиенты регистрируются
-    // динамически, их идентификаторы заранее неизвестны, и требование `aud`
-    // просто закрыло бы вход всем. Роль ограничителя здесь играет проверка, что
-    // человек есть в наших учётках, — см. вводный комментарий.
-    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer))
+    // Алгоритм наш, не из токена. Адресат — если задан, см. вводный комментарий.
+    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer, &bearer_audience()))
         .ok()
         .map(|d| d.claims)
 }
 
 /// Правила проверки токена — отдельно, чтобы их можно было прочитать и проверить
 /// тестом, а не выискивать среди сетевых вызовов.
-fn validation(issuer: &str) -> Validation {
+fn validation(issuer: &str, audience: &[String]) -> Validation {
     let mut val = Validation::new(Algorithm::RS256);
     val.set_issuer(&[issuer]);
-    val.validate_aud = false;
+    if audience.is_empty() {
+        val.validate_aud = false;
+    } else {
+        val.set_audience(audience);
+    }
     val
 }
 
@@ -722,14 +752,88 @@ mod bearer_tests {
     /// либо HS256, где «ключом» станет публичный ключ, известный всем.
     #[test]
     fn алгоритм_и_издатель_заданы_нами() {
-        let v = validation("https://auth.example/realms/x");
+        let v = validation("https://auth.example/realms/x", &[]);
         assert!(v.algorithms.contains(&Algorithm::RS256));
         assert_eq!(v.algorithms.len(), 1, "ровно один алгоритм, без выбора");
-        assert!(
-            !v.validate_aud,
-            "аудиторию не сверяем: клиенты регистрируются динамически"
-        );
+        assert!(!v.validate_aud, "адресат не задан — не сверяем, как раньше");
         assert!(v.iss.is_some(), "издатель обязан проверяться");
+    }
+
+    #[test]
+    fn адресаты_из_настройки() {
+        assert!(разобрать_адресатов(None).is_empty());
+        assert!(разобрать_адресатов(Some(" , ")).is_empty());
+        assert_eq!(
+            разобрать_адресатов(Some("https://mcp.example/mcp, other")),
+            vec!["https://mcp.example/mcp".to_string(), "other".to_string()]
+        );
+    }
+
+    // Подписываем настоящим RSA-ключом и проверяем тем же путём, что и в бою:
+    // `decode` с нашими правилами. Так проверяется поведение, а не поле структуры.
+    // Закрытый ключ — PKCS#1 DER; открытый задаём компонентами `n`/`e`, ровно
+    // как он приходит из JWKS Keycloak.
+    const ЗАКРЫТЫЙ: &[u8] = include_bytes!("../testdata/rsa_private.der");
+    const МОДУЛЬ: &str = include_str!("../testdata/rsa_n.txt");
+    const ИЗДАТЕЛЬ: &str = "https://auth.example/realms/x";
+
+    fn токен(aud: serde_json::Value) -> String {
+        let claims = serde_json::json!({
+            "iss": ИЗДАТЕЛЬ,
+            "exp": chrono_like_exp(),
+            "aud": aud,
+            "preferred_username": "badlord",
+        });
+        encode(
+            &Header::new(Algorithm::RS256),
+            &claims,
+            &EncodingKey::from_rsa_der(ЗАКРЫТЫЙ),
+        )
+        .unwrap()
+    }
+
+    fn chrono_like_exp() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600
+    }
+
+    fn пропустит(t: &str, адресаты: &[&str]) -> bool {
+        let адресаты: Vec<String> = адресаты.iter().map(|s| s.to_string()).collect();
+        decode::<AccessClaims>(
+            t,
+            &DecodingKey::from_rsa_components(МОДУЛЬ, "AQAB").unwrap(),
+            &validation(ИЗДАТЕЛЬ, &адресаты),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn токен_чужого_приложения_не_проходит_когда_адресат_задан() {
+        let мой = "https://mcp.example/mcp";
+        assert!(пропустит(
+            &токен(serde_json::json!(["account", мой])),
+            &[мой]
+        ));
+        assert!(пропустит(&токен(serde_json::json!(мой)), &[мой]));
+        assert!(!пропустит(
+            &токен(serde_json::json!("account")),
+            &[мой]
+        ));
+        assert!(!пропустит(
+            &токен(serde_json::json!(["account", "grafana"])),
+            &[мой]
+        ));
+    }
+
+    #[test]
+    fn без_настройки_адресат_не_важен() {
+        assert!(пропустит(
+            &токен(serde_json::json!("account")),
+            &[]
+        ));
     }
 
     /// Главное ограничение: пускаем только своих. Провайдер может выдать токен
