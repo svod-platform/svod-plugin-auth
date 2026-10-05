@@ -33,8 +33,9 @@ reqwest = { version = "0.13", default-features = false, features = [
 	"json",
 	"form",
 	"rustls-no-provider",
-	"webpki-roots",
 ] }
+# Встроенные корни Mozilla: reqwest 0.13.2+ убрал фичу webpki-roots, отдаём их сами.
+webpki-root-certs = "1"
 password-auth = "1"
 anyhow = "1"
 jsonwebtoken = { version = "11", default-features = false, features = [
