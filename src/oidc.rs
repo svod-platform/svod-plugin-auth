@@ -81,6 +81,7 @@ struct Discovery {
 async fn build_runtime(cfg: OidcConfig, secret: String) -> Option<Runtime> {
     // Таймаут: чтобы сохранение настроек ЕЛК с недоступным issuer не висло.
     let http = reqwest::Client::builder()
+        .tls_certs_only(builtin_roots())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default();
@@ -984,4 +985,12 @@ mod logout_tests {
         // С кодом это вход, даже если state совпал.
         assert!(!is_logout_return(Some("code"), Some("s1"), Some("s1")));
     }
+}
+
+/// Встроенные корни Mozilla (`webpki-root-certs`): не зависим от того, положены ли
+/// в контейнер системные сертификаты. DER для rustls не разбирается — ошибок нет.
+fn builtin_roots() -> impl Iterator<Item = reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .flat_map(|c| reqwest::Certificate::from_der(c))
 }
