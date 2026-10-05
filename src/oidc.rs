@@ -39,15 +39,16 @@ const TX_PATH: &str = "/api/v1/auth/oidc";
 /// id_token хранится для end-session (id_token_hint при выходе).
 const ID_COOKIE: &str = "oidc_id";
 const ID_PATH: &str = "/api/v1/auth";
+/// Метка выхода: случайный state, с которым ЕЛК вернёт браузер после
+/// завершения своей сессии. Лежит в куке на пути колбэка — колбэк по ней
+/// отличает возврат после выхода от входа.
+const LOGOUT_COOKIE: &str = "oidc_logout";
 
 struct Runtime {
     cfg: OidcConfig,
     auth_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
-    // Сейчас не используется (выход локальный), храним на случай возврата SSO-logout,
-    // когда у клиента зарегистрируют post-logout redirect URI.
-    #[allow(dead_code)]
     end_session_endpoint: Option<String>,
     secret: String,
     http: reqwest::Client,
@@ -346,6 +347,15 @@ pub async fn callback(
             .into_response()
     };
 
+    // Возврат после выхода из ЕЛК. Адрес возврата после выхода ЕЛК принимает
+    // только из списка адресов колбэка клиента, отдельного у нас нет — поэтому
+    // ЕЛК присылает браузер сюда же, без кода и с нашей меткой.
+    let mark = jar.get(LOGOUT_COOKIE).map(|c| c.value().to_string());
+    if is_logout_return(q.code.as_deref(), q.state.as_deref(), mark.as_deref()) {
+        let jar = jar.remove(Cookie::build(LOGOUT_COOKIE).path(TX_PATH).build());
+        return (jar, Redirect::to(&format!("{}?logout=1", front_login(&rt)))).into_response();
+    }
+
     if q.error.is_some() {
         return fail(jar, "keycloak");
     }
@@ -471,17 +481,77 @@ pub async fn callback(
     responses((status = 303, description = "Редирект на end-session Keycloak или на страницу входа"))
 )]
 pub async fn logout(jar: CookieJar) -> Response {
-    // Локальный выход: чистим наши cookie и возвращаемся на страницу входа.
-    // End-session Keycloak НЕ вызываем: (1) post-logout redirect не зарегистрирован
-    // у клиента и даёт ошибку; (2) единый SSO ВШЭ общий для всех сервисов вуза —
-    // гасить его при выходе из одного приложения не нужно (разлогинило бы везде).
+    // Полный выход: гасим и нашу сессию, и сессию ЕЛК.
+    //
+    // Раньше гасили только свою. Сессия ЕЛК оставалась, и следующий человек за
+    // тем же компьютером, нажав «Войти», попадал внутрь под чужой учёткой без
+    // пароля. Единый вход ВШЭ общий, поэтому выход завершает его и в остальных
+    // сервисах вуза — это осознанно, решение 05.10.2026.
+    let id_token = jar.get(ID_COOKIE).map(|c| c.value().to_string());
     let jar = jar
         .remove(Cookie::build(crate::handlers::COOKIE).path("/").build())
         .remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
-    // Метка «только что вышли»: без неё страница входа при выключенном локальном
-    // входе сразу уводит на ЕЛК, где сессия Keycloak жива, — и человек мгновенно
-    // оказывается внутри снова. Со стороны это выглядит как «кнопка не работает».
-    (jar, Redirect::to("/login?logout=1")).into_response()
+    let to_elk = rt().and_then(|rt| {
+        let end = rt.end_session_endpoint.as_deref()?;
+        let state = uuid::Uuid::new_v4().simple().to_string();
+        let url = end_session_url(
+            end,
+            &rt.cfg.client_id,
+            &rt.cfg.redirect_uri,
+            id_token.as_deref(),
+            &state,
+        )?;
+        Some((url, state))
+    });
+    match to_elk {
+        Some((url, state)) => {
+            let mark = Cookie::build((LOGOUT_COOKIE, state))
+                .path(TX_PATH)
+                .http_only(true)
+                .same_site(SameSite::Lax)
+                .secure(crate::handlers::cookie_secure())
+                .build();
+            (jar.add(mark), Redirect::to(&url)).into_response()
+        }
+        // ЕЛК выключен или не отдал адрес выхода — выходим только у себя.
+        // Метка «только что вышли» не даёт странице входа сразу увести на ЕЛК.
+        None => (jar, Redirect::to("/login?logout=1")).into_response(),
+    }
+}
+
+/// Адрес выхода ЕЛК.
+///
+/// `post_logout_redirect_uri` — наш адрес колбэка: другого ЕЛК не примет,
+/// список адресов выхода у клиента совпадает со списком адресов колбэка
+/// (проверено 05.10.2026: колбэк — 302, страница входа и корень — 400).
+///
+/// `id_token_hint` передаём, когда он есть: без него Keycloak при живой сессии
+/// показывает свою страницу «Вы уверены, что хотите выйти?».
+fn end_session_url(
+    end_session: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    id_token: Option<&str>,
+    state: &str,
+) -> Option<String> {
+    let mut params = vec![
+        ("client_id", client_id),
+        ("post_logout_redirect_uri", redirect_uri),
+        ("state", state),
+    ];
+    if let Some(t) = id_token {
+        params.push(("id_token_hint", t));
+    }
+    reqwest::Url::parse_with_params(end_session, &params)
+        .ok()
+        .map(String::from)
+}
+
+/// Это возврат после выхода, а не вход: кода нет, а state совпадает с меткой,
+/// которую мы поставили при выходе. Метка случайная — постоянная строка дала
+/// бы разлогинить человека любой ссылкой на колбэк.
+fn is_logout_return(code: Option<&str>, state: Option<&str>, mark: Option<&str>) -> bool {
+    code.is_none() && state.is_some() && state == mark
 }
 
 async fn exchange_code(rt: &Runtime, code: &str, verifier: &str) -> anyhow::Result<TokenResp> {
@@ -863,5 +933,55 @@ mod bearer_tests {
     async fn отключённая_учётка_не_пускается() {
         let m = хранилище("уволенный", "employee", false).await;
         assert!(identity_of(&m, "уволенный", None).await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+
+    const END: &str = "https://saml.hse.ru/realms/hse/protocol/openid-connect/logout";
+    const CB: &str = "https://aicatalog.hse.ru/api/v1/auth/oidc/callback";
+
+    fn query(url: &str) -> std::collections::HashMap<String, String> {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    #[test]
+    fn end_session_url_returns_to_callback_with_state_and_hint() {
+        let url = end_session_url(END, "rai", CB, Some("id.tok.en"), "s1").unwrap();
+        assert!(url.starts_with(END));
+        let q = query(&url);
+        assert_eq!(q["client_id"], "rai");
+        // Другой адрес ЕЛК не примет: список адресов выхода = список колбэков.
+        assert_eq!(q["post_logout_redirect_uri"], CB);
+        assert_eq!(q["state"], "s1");
+        // Без подсказки Keycloak спрашивает «Вы уверены?» при живой сессии.
+        assert_eq!(q["id_token_hint"], "id.tok.en");
+    }
+
+    #[test]
+    fn end_session_url_without_id_token_still_logs_out() {
+        // Кука с id_token могла пропасть — выход всё равно идёт через ЕЛК,
+        // пусть и с его страницей подтверждения.
+        let q = query(&end_session_url(END, "rai", CB, None, "s1").unwrap());
+        assert!(!q.contains_key("id_token_hint"));
+        assert_eq!(q["post_logout_redirect_uri"], CB);
+    }
+
+    #[test]
+    fn logout_return_needs_matching_mark_and_no_code() {
+        assert!(is_logout_return(None, Some("s1"), Some("s1")));
+        // Чужая или подставленная метка — не выход: иначе разлогинить
+        // человека можно было бы любой ссылкой на колбэк.
+        assert!(!is_logout_return(None, Some("s1"), Some("s2")));
+        assert!(!is_logout_return(None, Some("s1"), None));
+        assert!(!is_logout_return(None, None, None));
+        // С кодом это вход, даже если state совпал.
+        assert!(!is_logout_return(Some("code"), Some("s1"), Some("s1")));
     }
 }
