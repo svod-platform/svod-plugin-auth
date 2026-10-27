@@ -1,6 +1,6 @@
 [package]
 name = "svod-plugin-auth"
-version = "0.1.7"
+version = "0.1.8"
 # Версионируется независимо от продукта: совместимость с ядром и другими
 # плагинами объявлена в паспорте (`PluginManifest`) и проверяется на старте.
 edition = "2024"
@@ -39,7 +39,7 @@ webpki-root-certs = "1"
 password-auth = "1"
 anyhow = "1"
 jsonwebtoken = { version = "11", default-features = false, features = [
-	"rust_crypto",
+	"aws_lc_rs",
 ] }
 sha2 = "0.11"
 base64 = "0.23"
