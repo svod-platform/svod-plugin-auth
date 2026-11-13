@@ -68,6 +68,14 @@ api_tokens (id) {
     deleted -> Bool,
     legacy -> Bool,
     last_used_at -> Nullable<Timestamptz>,
+    scope -> Text,
+}
+}
+
+diesel::table! {
+api_token_objects (token_id, object_id) {
+    token_id -> Uuid,
+    object_id -> Uuid,
 }
 }
 
@@ -203,6 +211,7 @@ struct ApiTokenRow {
     created_at: chrono::DateTime<chrono::Utc>,
     legacy: bool,
     last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    scope: String,
 }
 
 #[derive(Insertable)]
@@ -216,6 +225,7 @@ struct ApiTokenInsert {
     role: String,
     token_hash: String,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    scope: String,
 }
 
 impl From<ApiTokenRow> for ApiToken {
@@ -232,6 +242,7 @@ impl From<ApiTokenRow> for ApiToken {
             created_at: r.created_at,
             legacy: r.legacy,
             last_used_at: r.last_used_at,
+            scope: r.scope,
         }
     }
 }
@@ -974,6 +985,7 @@ impl ApiTokenRepo for PgAuth {
             role: t.role,
             token_hash: t.token_hash,
             expires_at: t.expires_at,
+            scope: t.scope,
         };
         let mut conn = self.pool.get().await.map_err(internal)?;
         let created: ApiTokenRow = diesel::insert_into(api_tokens::table)
@@ -1053,6 +1065,32 @@ impl ApiTokenRepo for PgAuth {
             .map_err(internal)?;
         Ok(())
     }
+
+    async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::insert_into(api_token_objects::table)
+            .values((
+                api_token_objects::token_id.eq(token_id),
+                api_token_objects::object_id.eq(object_id),
+            ))
+            .on_conflict_do_nothing()
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn token_owns_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<bool> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::select(diesel::dsl::exists(
+            api_token_objects::table
+                .filter(api_token_objects::token_id.eq(token_id))
+                .filter(api_token_objects::object_id.eq(object_id)),
+        ))
+        .get_result(&mut *conn)
+        .await
+        .map_err(internal)
+    }
 }
 
 /// Учётные данные в памяти (демо и тесты).
@@ -1065,6 +1103,7 @@ pub struct MemAuth {
     reg_tokens: RwLock<Vec<RegistrationToken>>,
     oidc_grants: RwLock<Vec<OidcRoleGrant>>,
     api_tokens: RwLock<Vec<ApiToken>>,
+    token_objects: RwLock<std::collections::HashSet<(Uuid, Uuid)>>,
     login_events: RwLock<Vec<LoginEvent>>,
     totp: RwLock<Vec<UserTotp>>,
     /// Резервные коды: (логин, sha256-хэш, погашен?).
@@ -1525,6 +1564,7 @@ impl ApiTokenRepo for MemAuth {
             created_at: chrono::Utc::now(),
             legacy: false,
             last_used_at: None,
+            scope: t.scope,
         };
         self.api_tokens.write().unwrap().push(rec.clone());
         Ok(rec)
@@ -1588,6 +1628,22 @@ impl ApiTokenRepo for MemAuth {
             t.last_used_at = Some(at);
         }
         Ok(())
+    }
+
+    async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()> {
+        self.token_objects
+            .write()
+            .unwrap()
+            .insert((token_id, object_id));
+        Ok(())
+    }
+
+    async fn token_owns_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<bool> {
+        Ok(self
+            .token_objects
+            .read()
+            .unwrap()
+            .contains(&(token_id, object_id)))
     }
 }
 
