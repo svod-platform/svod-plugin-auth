@@ -273,6 +273,10 @@ pub struct ApiToken {
     /// Когда токеном пользовались в последний раз. `None` — ни разу с момента,
     /// как отметка появилась. Обновляется с загрубением (см. `touch_api_token`).
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Область действия: `full` — всё, что может владелец; `drafts` — только
+    /// создание и правка черновиков (для ИИ-помощника). Чем именно ограничен
+    /// `drafts`, решает продукт: он знает свои маршруты.
+    pub scope: String,
 }
 
 /// Данные для создания API-токена (хэш уже посчитан вызывающим).
@@ -285,6 +289,7 @@ pub struct ApiTokenNew {
     pub role: String,
     pub token_hash: String,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub scope: String,
 }
 
 /// Суб-порт: долгоживущие API-токены агентов/интеграций.
@@ -311,6 +316,11 @@ pub trait ApiTokenRepo: Send + Sync {
     ) -> ApiResult<u64>;
     /// Отметить факт использования токена.
     async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()>;
+    /// Запомнить объект, созданный этим токеном (повтор — без ошибки). Токен
+    /// с узкой областью потом может править только такие объекты.
+    async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()>;
+    /// Создан ли объект этим токеном.
+    async fn token_owns_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<bool>;
 }
 
 svod_kernel::port!(dyn UserRepo, "UserRepo");

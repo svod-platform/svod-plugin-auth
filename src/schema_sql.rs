@@ -143,4 +143,16 @@ CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
         "2026-08-11-000000_api_tokens_last_used",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS last_used_at timestamp with time zone;",
     ),
+    // Область токена и объекты, созданные им: токен ИИ-помощника создаёт
+    // черновики от имени человека и правит только то, что создал сам.
+    Migration::new(
+        "2026-11-13-000000_api_tokens_scope",
+        "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS scope text DEFAULT 'full' NOT NULL;
+CREATE TABLE IF NOT EXISTS api_token_objects (
+    token_id uuid NOT NULL,
+    object_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT api_token_objects_pkey PRIMARY KEY (token_id, object_id)
+);",
+    ),
 ];

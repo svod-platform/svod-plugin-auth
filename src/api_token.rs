@@ -22,9 +22,15 @@ use crate::AuthCtx;
 use crate::store::{ApiToken, ApiTokenNew, ApiTokenRepo};
 use std::sync::Arc;
 
+/// Область токена: всё, что может владелец.
+pub const SCOPE_FULL: &str = "full";
+/// Область токена ИИ-помощника: только создание и правка своих черновиков.
+/// Какие запросы это значит, решает продукт (он знает маршруты каталога).
+pub const SCOPE_DRAFTS: &str = "drafts";
+
 /// SHA-256 hex от строки токена (ручное hex-кодирование — как в handlers.rs,
-/// без внешнего крейта `hex`).
-fn hash_token(plaintext: &str) -> String {
+/// без внешнего крейта `hex`). Публичный: по нему продукт находит токен запроса.
+pub fn hash_token(plaintext: &str) -> String {
     Sha256::digest(plaintext.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -68,6 +74,9 @@ pub struct CreateApiTokenRequest {
     /// Срок жизни: `30d`/`90d`/`365d`. Пусто — бессрочный.
     #[serde(default)]
     pub expires_in: Option<String>,
+    /// Область: `full` (по умолчанию) или `drafts` — только черновики.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Представление токена без секрета (для списка/управления).
@@ -88,6 +97,8 @@ pub struct ApiTokenView {
     /// `None` — с момента появления отметки токеном не пользовались.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Область: `full` или `drafts`.
+    pub scope: String,
 }
 
 impl From<ApiToken> for ApiTokenView {
@@ -100,6 +111,7 @@ impl From<ApiToken> for ApiTokenView {
             created_at: t.created_at,
             legacy: t.legacy,
             last_used_at: t.last_used_at,
+            scope: t.scope,
         }
     }
 }
@@ -134,6 +146,15 @@ pub async fn create(
         return Err(AppError::BadRequest("имя токена обязательно".into()));
     }
     let expires_at = expires_from(req.expires_in.as_deref())?;
+    let scope = match req.scope.as_deref().map(str::trim) {
+        None | Some("") | Some(SCOPE_FULL) => SCOPE_FULL,
+        Some(SCOPE_DRAFTS) => SCOPE_DRAFTS,
+        Some(other) => {
+            return Err(AppError::BadRequest(format!(
+                "scope: ожидается «{SCOPE_FULL}» или «{SCOPE_DRAFTS}», получено «{other}»"
+            )));
+        }
+    };
     let plaintext = gen_plaintext();
     let token = cx
         .api_tokens
@@ -145,6 +166,7 @@ pub async fn create(
             role: user.role.key().to_string(),
             token_hash: hash_token(&plaintext),
             expires_at,
+            scope: scope.to_string(),
         })
         .await?;
     Ok((
@@ -243,6 +265,8 @@ pub async fn rotate(
             role,
             token_hash: hash_token(&plaintext),
             expires_at: old.expires_at,
+            // Ротация меняет секрет, а не права: узкий токен остаётся узким.
+            scope: old.scope.clone(),
         })
         .await?;
     // Старый отзываем — прежний секрет перестаёт действовать.
@@ -348,7 +372,30 @@ mod tests {
             role: role.into(),
             token_hash: hash_token(&gen_plaintext()),
             expires_at: None,
+            scope: SCOPE_FULL.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn объекты_токена_помнятся_только_за_ним() {
+        let repo = MemAuth::default();
+        let a = repo
+            .create_api_token(new_token("u1", "ivanov", "author"))
+            .await
+            .unwrap();
+        let b = repo
+            .create_api_token(new_token("u1", "ivanov", "author"))
+            .await
+            .unwrap();
+        let obj = Uuid::new_v4();
+        repo.remember_token_object(a.id, obj).await.unwrap();
+        repo.remember_token_object(a.id, obj).await.unwrap(); // повтор — без ошибки
+        assert!(repo.token_owns_object(a.id, obj).await.unwrap());
+        assert!(
+            !repo.token_owns_object(b.id, obj).await.unwrap(),
+            "чужой токен того же человека"
+        );
+        assert!(!repo.token_owns_object(a.id, Uuid::new_v4()).await.unwrap());
     }
 
     #[tokio::test]
