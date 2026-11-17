@@ -13,6 +13,7 @@ pub mod api_token;
 pub mod dto;
 pub mod handlers;
 mod jwt;
+mod oauth;
 pub mod oidc;
 pub mod openapi;
 pub mod pg;
@@ -255,6 +256,8 @@ impl Plugin for AuthPlugin {
             .route("/tokens", get(api_token::list).post(api_token::create))
             .route("/tokens/{id}", delete(api_token::revoke))
             .route("/tokens/{id}/rotate", post(api_token::rotate))
+            // Вход внешнего приложения ИИ-помощника (OAuth code + PKCE).
+            .merge(oauth::routes())
     }
 }
 
