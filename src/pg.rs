@@ -1091,6 +1091,17 @@ impl ApiTokenRepo for PgAuth {
         .await
         .map_err(internal)
     }
+
+    async fn count_token_objects(&self, token_id: Uuid) -> ApiResult<u64> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n: i64 = api_token_objects::table
+            .filter(api_token_objects::token_id.eq(token_id))
+            .count()
+            .get_result(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n as u64)
+    }
 }
 
 /// Учётные данные в памяти (демо и тесты).
@@ -1644,6 +1655,16 @@ impl ApiTokenRepo for MemAuth {
             .read()
             .unwrap()
             .contains(&(token_id, object_id)))
+    }
+
+    async fn count_token_objects(&self, token_id: Uuid) -> ApiResult<u64> {
+        Ok(self
+            .token_objects
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == token_id)
+            .count() as u64)
     }
 }
 

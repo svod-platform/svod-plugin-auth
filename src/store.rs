@@ -321,6 +321,8 @@ pub trait ApiTokenRepo: Send + Sync {
     async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()>;
     /// Создан ли объект этим токеном.
     async fn token_owns_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<bool>;
+    /// Сколько объектов создал токен — для лимита на токен помощника.
+    async fn count_token_objects(&self, token_id: Uuid) -> ApiResult<u64>;
 }
 
 svod_kernel::port!(dyn UserRepo, "UserRepo");

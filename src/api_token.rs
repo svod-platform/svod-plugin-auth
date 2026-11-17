@@ -396,6 +396,15 @@ mod tests {
             "чужой токен того же человека"
         );
         assert!(!repo.token_owns_object(a.id, Uuid::new_v4()).await.unwrap());
+        repo.remember_token_object(a.id, Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.count_token_objects(a.id).await.unwrap(),
+            2,
+            "повтор не считается дважды"
+        );
+        assert_eq!(repo.count_token_objects(b.id).await.unwrap(), 0);
     }
 
     #[tokio::test]
