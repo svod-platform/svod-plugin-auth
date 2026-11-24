@@ -37,6 +37,7 @@ use crate::store::{
     ApiTokenRepo, LoginEventRepo, OidcGrantRepo, RegistrationRepo, TotpRepo, UserRepo,
 };
 use svod_kernel::domain::repository::SettingsRepo;
+use svod_kernel::storage::Storage;
 
 /// Контекст плагина: только СВОИ порты, а не «всё хранилище».
 /// Собирается из реестра служб один раз; хендлеры получают его через `FromRef`.
@@ -91,7 +92,7 @@ impl Plugin for AuthPlugin {
         PluginManifest {
             id: "auth",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.2, <0.3",
+            kernel: "0.3",
             name: "Аутентификация и учётные записи",
             // Зависимостей от других плагинов нет: оповещение администраторов
             // о запросе сброса пароля идёт СОБЫТИЕМ через шину, а кто и как его
@@ -99,6 +100,7 @@ impl Plugin for AuthPlugin {
             deps: &[],
             default_enabled: true,
             requires: &[
+                Storage::NAME,
                 <dyn store::UserRepo as Port>::NAME,
                 <dyn store::LoginEventRepo as Port>::NAME,
                 <dyn store::TotpRepo as Port>::NAME,
@@ -145,9 +147,9 @@ impl Plugin for AuthPlugin {
     /// админ, режимы входа) — вместе со своими таблицами.
     async fn provide_ports(
         &self,
-        storage: &svod_kernel::storage::Storage,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
+        let storage = platform.require::<Storage>();
         // Механизм сессии — служба приложения: секрет читает плагин входа (он
         // владеет входом), а разбирает cookie ядро. Раньше секрет лежал в
         // глобальном `OnceLock`, общем на процесс.
@@ -156,7 +158,7 @@ impl Plugin for AuthPlugin {
             platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
         )?;
         platform.provide::<dyn svod_kernel::session::Session>(std::sync::Arc::new(session));
-        pg::provide(storage, platform);
+        pg::provide(&storage, platform);
         // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
         // `Authorization: Bearer mytask_…`, когда есть эта служба.
         platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
