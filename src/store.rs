@@ -5,6 +5,7 @@
 //! регистрирует хост в реестре служб (`Platform`), плагин достаёт её по типу.
 
 use async_trait::async_trait;
+use jiff::Timestamp;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -17,11 +18,11 @@ pub struct RegistrationToken {
     pub token: String,
     pub role: String,
     pub note: Option<String>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-    pub used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Timestamp,
+    pub used_at: Option<Timestamp>,
     pub used_by: Option<String>,
     pub created_by: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Данные для создания ссылки регистрации.
@@ -30,7 +31,7 @@ pub struct RegistrationTokenNew {
     pub token: String,
     pub role: String,
     pub note: Option<String>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Timestamp,
     pub created_by: String,
 }
 
@@ -42,9 +43,9 @@ pub struct OidcRoleGrant {
     pub username: String,
     pub role: String,
     pub note: Option<String>,
-    pub applied_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub applied_at: Option<Timestamp>,
     pub created_by: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Данные для создания предназначенной роли ЕЛК.
@@ -65,7 +66,7 @@ pub struct LocalUser {
     pub email: Option<String>,
     pub role: String,
     pub active: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: Timestamp,
     pub created_by: String,
     /// Источник учётной записи: `local` (вход по паролю) | `oidc` (вход через ЕЛК).
     pub source: String,
@@ -103,7 +104,7 @@ pub struct LocalUserNew {
 pub struct LoginEvent {
     pub id: Uuid,
     pub username: String,
-    pub occurred_at: chrono::DateTime<chrono::Utc>,
+    pub occurred_at: Timestamp,
     pub method: String,
     pub success: bool,
     pub ip: Option<String>,
@@ -265,14 +266,14 @@ pub struct ApiToken {
     pub role: String,
     /// SHA-256 hex от plaintext (`mytask_…`). Сам токен не хранится.
     pub token_hash: String,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Option<Timestamp>,
+    pub created_at: Timestamp,
     /// Унаследованный токен: перенесён из прежней системы. Работает, но фронт
     /// показывает бейдж «ротируйте»; после ротации заменяется нативным.
     pub legacy: bool,
     /// Когда токеном пользовались в последний раз. `None` — ни разу с момента,
     /// как отметка появилась. Обновляется с загрубением (см. `touch_api_token`).
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_used_at: Option<Timestamp>,
     /// Область действия: `full` — всё, что может владелец; `drafts` — только
     /// создание и правка черновиков (для ИИ-помощника). Чем именно ограничен
     /// `drafts`, решает продукт: он знает свои маршруты.
@@ -288,7 +289,7 @@ pub struct ApiTokenNew {
     pub name: String,
     pub role: String,
     pub token_hash: String,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<Timestamp>,
     pub scope: String,
 }
 
@@ -315,7 +316,7 @@ pub trait ApiTokenRepo: Send + Sync {
         role: &str,
     ) -> ApiResult<u64>;
     /// Отметить факт использования токена.
-    async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()>;
+    async fn touch_api_token(&self, id: Uuid, at: Timestamp) -> ApiResult<()>;
     /// Запомнить объект, созданный этим токеном (повтор — без ошибки). Токен
     /// с узкой областью потом может править только такие объекты.
     async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()>;

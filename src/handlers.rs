@@ -8,6 +8,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use jiff::{Timestamp, tz::TimeZoneDatabase};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -16,6 +17,7 @@ use crate::dto::{ForgotPasswordRequest, RegisterInfo, RegisterRequest};
 use crate::store::{LocalUserNew, LoginEventNew};
 use crate::user_admin::{check_password, norm_username};
 use sha2::{Digest, Sha256};
+use svod_kernel::datetime::utc_rfc3339;
 use svod_kernel::domain::access::Role;
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
@@ -818,12 +820,12 @@ pub async fn register_info(
     if t.used_at.is_some() {
         return Err(AppError::Conflict("Ссылка уже использована".into()));
     }
-    if t.expires_at <= chrono::Utc::now() {
+    if t.expires_at <= Timestamp::now() {
         return Err(AppError::BadRequest("Срок действия ссылки истёк".into()));
     }
     Ok(Json(RegisterInfo {
         role: t.role,
-        expires_at: t.expires_at.to_rfc3339(),
+        expires_at: utc_rfc3339(t.expires_at),
     }))
 }
 
@@ -920,7 +922,7 @@ pub async fn forgot_password(
             "auth",
             "password_reset_request".into(),
             who.clone(),
-            chrono::Utc::now().to_rfc3339(),
+            utc_rfc3339(Timestamp::now()),
         );
         ev.message = format!("Запрос на сброс пароля: {who}");
         ev.audience_roles = vec!["admin".into()];
@@ -1084,24 +1086,27 @@ pub async fn set_my_timezone(
     }
     let id = uuid::Uuid::parse_str(&user.uid)
         .map_err(|_| AppError::BadRequest("пояс доступен только локальным учёткам".into()))?;
-    let tz = req
-        .timezone
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    // Проверяем ЗДЕСЬ, а не при чтении: строка приходит из браузера, и мусор в
-    // базе потом молча превратится в «пояс по умолчанию» у конкретного человека
-    // — то есть в неверные слова «сегодня»/«завтра», причём только у него.
-    if let Some(z) = &tz
-        && z.parse::<chrono_tz::Tz>().is_err()
-    {
-        return Err(AppError::BadRequest(format!(
-            "неизвестный часовой пояс: {z}"
-        )));
-    }
+    let tz = parse_timezone(req.timezone.as_deref())?;
     if !cx.users.set_local_user_timezone(id, tz).await? {
         return Err(AppError::NotFound);
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+fn parse_timezone(timezone: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(name) = timezone.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    // Сверяем точное имя из встроенной базы: Jiff ищет без учёта регистра.
+    if !TimeZoneDatabase::bundled()
+        .available()
+        .any(|id| id.as_str() == name)
+    {
+        return Err(AppError::BadRequest(format!(
+            "неизвестный часовой пояс: {name}"
+        )));
+    }
+    Ok(Some(name.to_owned()))
 }
 
 /// Тело запроса смены собственного аватара.
@@ -1153,4 +1158,40 @@ pub async fn set_my_avatar(
         email,
         avatar,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timezone_preserves_case_and_aliases() {
+        for name in [
+            "Europe/Moscow",
+            "UTC",
+            "Etc/GMT+3",
+            "US/Eastern",
+            "Europe/Kiev",
+        ] {
+            assert_eq!(parse_timezone(Some(name)).unwrap().as_deref(), Some(name));
+        }
+        assert_eq!(
+            parse_timezone(Some("  US/Eastern ")).unwrap().as_deref(),
+            Some("US/Eastern")
+        );
+        for name in [
+            "europe/Moscow",
+            "utc",
+            "+03:00",
+            "Etc/Unknown",
+            "Mars/Olympus",
+        ] {
+            assert!(matches!(
+                parse_timezone(Some(name)),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+        assert_eq!(parse_timezone(None).unwrap(), None);
+        assert_eq!(parse_timezone(Some(" \t")).unwrap(), None);
+    }
 }

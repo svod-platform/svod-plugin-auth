@@ -851,7 +851,7 @@ mod bearer_tests {
     fn токен(aud: serde_json::Value) -> String {
         let claims = serde_json::json!({
             "iss": ИЗДАТЕЛЬ,
-            "exp": chrono_like_exp(),
+            "exp": jsonwebtoken::get_current_timestamp() + 600,
             "aud": aud,
             "preferred_username": "badlord",
         });
@@ -861,14 +861,6 @@ mod bearer_tests {
             &EncodingKey::from_rsa_der(ЗАКРЫТЫЙ),
         )
         .unwrap()
-    }
-
-    fn chrono_like_exp() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 600
     }
 
     fn пропустит(t: &str, адресаты: &[&str]) -> bool {

@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -83,7 +84,7 @@ struct Pending {
     client_id: String,
     redirect_uri: String,
     challenge: String,
-    expires: chrono::DateTime<chrono::Utc>,
+    expires: Timestamp,
 }
 
 #[derive(Default)]
@@ -151,7 +152,7 @@ async fn authorize(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     {
         let mut m = codes.0.lock().unwrap();
         m.retain(|_, p| p.expires > now);
@@ -165,7 +166,7 @@ async fn authorize(
                 client_id: req.client_id,
                 redirect_uri: req.redirect_uri.clone(),
                 challenge: req.code_challenge,
-                expires: now + chrono::Duration::seconds(CODE_TTL_SECS),
+                expires: now + SignedDuration::from_secs(CODE_TTL_SECS),
             },
         );
     }
@@ -231,7 +232,7 @@ async fn token(
     let Some(p) = codes.0.lock().unwrap().remove(&req.code) else {
         return oauth_error("invalid_grant", "код неизвестен или уже использован");
     };
-    if p.expires <= chrono::Utc::now()
+    if p.expires <= Timestamp::now()
         || p.client_id != req.client_id
         || p.redirect_uri != req.redirect_uri
         || !pkce_ok(&req.code_verifier, &p.challenge)
@@ -246,7 +247,8 @@ async fn token(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let expires = chrono::Utc::now() + chrono::Duration::hours(c.ttl_hours);
+    let ttl = SignedDuration::from_hours(c.ttl_hours);
+    let expires = Timestamp::now() + ttl;
     let created = cx
         .api_tokens
         .create_api_token(ApiTokenNew {
@@ -256,7 +258,7 @@ async fn token(
             name: format!(
                 "{} (вход {})",
                 c.name,
-                chrono::Utc::now().format("%d.%m.%Y %H:%M UTC")
+                Timestamp::now().strftime("%d.%m.%Y %H:%M UTC")
             ),
             role: p.role,
             token_hash: hash_token(&plaintext),
@@ -268,7 +270,7 @@ async fn token(
         Ok(_) => Json(json!({
             "access_token": plaintext,
             "token_type": "Bearer",
-            "expires_in": c.ttl_hours * 3600,
+            "expires_in": ttl.as_secs(),
             "scope": SCOPE_DRAFTS,
         }))
         .into_response(),

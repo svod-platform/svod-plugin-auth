@@ -9,6 +9,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
@@ -48,7 +49,7 @@ fn gen_plaintext() -> String {
 
 /// Разобрать срок жизни (`30d`/`90d`/`365d`/`Nd`) в момент истечения от now.
 /// Пусто/None — бессрочный. Некорректное значение — ошибка.
-fn expires_from(spec: Option<&str>) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
+fn expires_from(spec: Option<&str>, now: Timestamp) -> ApiResult<Option<Timestamp>> {
     match spec.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) => {
@@ -60,7 +61,10 @@ fn expires_from(spec: Option<&str>) -> ApiResult<Option<chrono::DateTime<chrono:
                     "expires_in: срок должен быть положительным".into(),
                 ));
             }
-            Ok(Some(chrono::Utc::now() + chrono::Duration::days(days)))
+            days.checked_mul(86_400)
+                .and_then(|seconds| now.checked_add(SignedDuration::from_secs(seconds)).ok())
+                .map(Some)
+                .ok_or_else(|| AppError::BadRequest("expires_in: срок слишком велик".into()))
         }
     }
 }
@@ -87,8 +91,10 @@ pub struct ApiTokenView {
     pub name: String,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<Timestamp>,
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: Timestamp,
     /// Унаследованный токен (перенесён из прежней системы): работает, но требует
     /// ротации. Фронт показывает бейдж и кнопку «Ротировать».
     pub legacy: bool,
@@ -96,7 +102,8 @@ pub struct ApiTokenView {
     /// какой из них сейчас в деле: секрет в базе не хранится, сравнить не с чем.
     /// `None` — с момента появления отметки токеном не пользовались.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_used_at: Option<Timestamp>,
     /// Область: `full` или `drafts`.
     pub scope: String,
 }
@@ -145,7 +152,7 @@ pub async fn create(
     if name.is_empty() {
         return Err(AppError::BadRequest("имя токена обязательно".into()));
     }
-    let expires_at = expires_from(req.expires_in.as_deref())?;
+    let expires_at = expires_from(req.expires_in.as_deref(), Timestamp::now())?;
     let scope = match req.scope.as_deref().map(str::trim) {
         None | Some("") | Some(SCOPE_FULL) => SCOPE_FULL,
         Some(SCOPE_DRAFTS) => SCOPE_DRAFTS,
@@ -307,17 +314,17 @@ impl ApiTokenResolver for TokenResolver {
             .flatten()?;
         // Просроченный — не пускаем.
         if let Some(exp) = t.expires_at
-            && exp <= chrono::Utc::now()
+            && exp <= Timestamp::now()
         {
             return None;
         }
         // Отметка использования — с загрублением до TOUCH_EVERY и в фоне: она
         // нужна человеку в настройках, а не запросу, и платить за неё записью в
         // БД на каждый вызов API незачем.
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let stale = t
             .last_used_at
-            .is_none_or(|prev| now - prev >= chrono::Duration::minutes(TOUCH_EVERY_MIN));
+            .is_none_or(|prev| now - prev >= SignedDuration::from_mins(TOUCH_EVERY_MIN));
         if stale {
             let repo = self.repo.clone();
             let id = t.id;
@@ -373,6 +380,98 @@ mod tests {
             token_hash: hash_token(&gen_plaintext()),
             expires_at: None,
             scope: SCOPE_FULL.into(),
+        }
+    }
+
+    #[test]
+    fn expiry_uses_fixed_days_and_rejects_out_of_range_values() {
+        let now: Timestamp = "2026-03-08T06:59:15.123456Z".parse().unwrap();
+        let tomorrow: Timestamp = "2026-03-09T06:59:15.123456Z".parse().unwrap();
+
+        for spec in [" 1d ", "1"] {
+            assert_eq!(expires_from(Some(spec), now).unwrap(), Some(tomorrow));
+        }
+        for spec in [None, Some(" ")] {
+            assert_eq!(expires_from(spec, now).unwrap(), None);
+        }
+        for spec in ["0d", "-1d", "1h", "10000000d", "9223372036854775807d"] {
+            assert!(matches!(
+                expires_from(Some(spec), now),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_bearer_is_rejected() {
+        let repo = Arc::new(MemAuth::default());
+        let resolver = TokenResolver {
+            repo: repo.clone(),
+            users: repo.clone(),
+        };
+        let mut token = new_token("uid-1", "ivanov", "author");
+        token.token_hash = hash_token("mytask_expired");
+        token.expires_at = Some(Timestamp::UNIX_EPOCH);
+        repo.create_api_token(token).await.unwrap();
+
+        let mut token = new_token("uid-1", "ivanov", "author");
+        token.token_hash = hash_token("mytask_permanent");
+        repo.create_api_token(token).await.unwrap();
+
+        assert!(resolver.resolve("mytask_expired", None).await.is_none());
+        assert_eq!(
+            resolver
+                .resolve("mytask_permanent", None)
+                .await
+                .unwrap()
+                .uid,
+            "uid-1"
+        );
+    }
+
+    #[test]
+    fn api_token_view_preserves_json_and_openapi_timestamps() {
+        use serde_json::{json, to_value};
+        use utoipa::OpenApi;
+
+        let at = "2026-03-08T06:59:15.123456Z";
+        let timestamp: Timestamp = at.parse().unwrap();
+        let mut view = ApiTokenView {
+            id: Uuid::nil(),
+            name: "agent".into(),
+            role: "author".into(),
+            expires_at: None,
+            created_at: timestamp,
+            legacy: false,
+            last_used_at: None,
+            scope: SCOPE_FULL.into(),
+        };
+        let mut expected = json!({
+            "id": Uuid::nil(),
+            "name": "agent",
+            "role": "author",
+            "createdAt": at,
+            "legacy": false,
+            "scope": SCOPE_FULL,
+        });
+        assert_eq!(to_value(&view).unwrap(), expected);
+        view.expires_at = Some(timestamp);
+        view.last_used_at = Some(timestamp);
+        expected["expiresAt"] = json!(at);
+        expected["lastUsedAt"] = json!(at);
+        assert_eq!(to_value(&view).unwrap(), expected);
+
+        let spec = to_value(crate::openapi::PluginApi::openapi()).unwrap();
+        let schema = &spec["components"]["schemas"]["ApiTokenView"];
+        let properties = &schema["properties"];
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(properties["createdAt"]["type"], json!("string"));
+        assert_eq!(properties["createdAt"]["format"], json!("date-time"));
+        assert!(required.contains(&json!("createdAt")));
+        for name in ["expiresAt", "lastUsedAt"] {
+            assert_eq!(properties[name]["type"], json!(["string", "null"]));
+            assert_eq!(properties[name]["format"], json!("date-time"));
+            assert!(!required.contains(&json!(name)));
         }
     }
 
@@ -444,7 +543,7 @@ mod tests {
             .unwrap();
         assert!(t.last_used_at.is_none(), "свежий токен ещё не использован");
 
-        let at = chrono::Utc::now();
+        let at = Timestamp::now();
         repo.touch_api_token(t.id, at).await.unwrap();
         let after = repo.list_api_tokens("uid-1").await.unwrap();
         assert_eq!(after[0].last_used_at, Some(at));
