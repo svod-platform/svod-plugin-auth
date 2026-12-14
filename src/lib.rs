@@ -19,6 +19,8 @@ pub mod openapi;
 mod password;
 pub use password::PasswordPolicy;
 pub mod pg;
+mod providers;
+pub use providers::{ApiTokenPlugin, OAuthPlugin, OidcPlugin, PasswordPlugin, TotpPlugin};
 mod schema_sql;
 pub mod sessions;
 pub mod setup;
@@ -26,7 +28,7 @@ pub mod store;
 pub mod totp;
 pub mod user_admin;
 
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use svod_kernel::platform::Port;
 
 use svod_kernel::AppState;
@@ -102,17 +104,29 @@ const MANAGED_PORTS: &[&str] = &[
     <dyn store::ApiTokenRepo>::NAME,
     geoip::GeoIp::NAME,
     <dyn svod_kernel::session::SessionLayer>::NAME,
-    PasswordPolicy::NAME,
     sessions::Sessions::NAME,
+    PasswordPolicy::NAME,
     attempts::Attempts::NAME,
+    providers::PasswordLogin::NAME,
+    TotpPlugin::NAME,
 ];
-const BASE_PORTS: &[&str] = MANAGED_PORTS.split_at(MANAGED_PORTS.len() - 4).0;
+const SESSION_PORTS: &[&str] = MANAGED_PORTS.split_at(MANAGED_PORTS.len() - 4).0;
+const BASE_PORTS: &[&str] = SESSION_PORTS.split_at(SESSION_PORTS.len() - 2).0;
+const CORE_PORTS: &[&str] = &{
+    let mut ports = [providers::Core::NAME; SESSION_PORTS.len() + 1];
+    ports
+        .split_at_mut(SESSION_PORTS.len())
+        .0
+        .copy_from_slice(SESSION_PORTS);
+    ports
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
     Classic,
     Local,
     Managed,
+    Core,
 }
 
 #[allow(non_upper_case_globals)]
@@ -131,6 +145,17 @@ impl AuthPlugin {
         Self {
             profile: Profile::Managed,
         }
+    }
+
+    /// Только сеансы, профили и управление учётными записями. Способы входа выбирает продукт.
+    pub const fn core() -> Self {
+        Self {
+            profile: Profile::Core,
+        }
+    }
+
+    fn managed_sessions(&self) -> bool {
+        matches!(self.profile, Profile::Managed | Profile::Core)
     }
 }
 
@@ -151,10 +176,10 @@ impl Plugin for AuthPlugin {
                 Storage::NAME,
                 <dyn svod_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
-            provides: if self.profile == Profile::Managed {
-                MANAGED_PORTS
-            } else {
-                BASE_PORTS
+            provides: match self.profile {
+                Profile::Core => CORE_PORTS,
+                Profile::Managed => MANAGED_PORTS,
+                _ => BASE_PORTS,
             },
             features: &[],
         }
@@ -168,7 +193,11 @@ impl Plugin for AuthPlugin {
         // это его экран. Раньше десять флагов для него заполняла оболочка —
         // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
         let i = platform.install();
-        let oidc = self.profile == Profile::Classic && settings.oidc_configured();
+        let oidc = (self.profile == Profile::Classic || platform.get::<OidcPlugin>().is_some())
+            && settings.oidc_configured();
+        let local_login = (self.profile != Profile::Core
+            || platform.get::<providers::PasswordLogin>().is_some())
+            && handlers::local_login_enabled();
         let admin_access = oidc || crate::handlers::has_bootstrap_admin() || i.demo_data;
         crate::setup::init(crate::setup::SetupFlags {
             database: i.database,
@@ -184,10 +213,10 @@ impl Plugin for AuthPlugin {
             admin_access,
             mdm: settings.mdm_configured(),
             esb: settings.esb_configured(),
-            local_login: crate::handlers::local_login_enabled(),
+            local_login,
         });
-        if !crate::handlers::local_login_enabled() && !oidc {
-            tracing::warn!("DISABLE_LOCAL_LOGIN set but OIDC is off — no login method available!");
+        if !local_login && !oidc {
+            tracing::warn!("No interactive login method is configured");
         }
     }
 
@@ -212,47 +241,46 @@ impl Plugin for AuthPlugin {
         platform.provide::<dyn svod_kernel::session::Session>(session.clone());
         platform.provide(session);
         accounts::provide(&storage, platform);
-        if self.profile == Profile::Managed {
-            sessions::install(platform, &storage).await?;
+        if self.managed_sessions() {
+            sessions::install(platform, &storage)?;
         }
-        if self.profile != Profile::Classic {
-            return Ok(());
+        match self.profile {
+            Profile::Classic => {
+                providers::install_tokens(platform, false)?;
+                oidc::provide(platform);
+            }
+            Profile::Managed => {
+                providers::install_password(platform).await?;
+                platform.provide(Arc::new(TotpPlugin));
+            }
+            Profile::Core => {
+                platform.provide(Arc::new(providers::Core));
+            }
+            Profile::Local => {}
         }
-        // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
-        // `Authorization: Bearer mytask_…`, когда есть эта служба.
-        platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
-            api_token::TokenResolver {
-                repo: platform.require::<dyn store::ApiTokenRepo>(),
-                users: platform.require::<dyn store::UserRepo>(),
-            },
-        ));
-        oidc::provide(platform);
 
         Ok(())
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
-        let mut doc = <openapi::PluginApi as utoipa::OpenApi>::openapi();
-        if self.profile == Profile::Managed {
-            doc.merge(<sessions::ManagedApi as utoipa::OpenApi>::openapi());
+        use utoipa::OpenApi;
+        if self.profile == Profile::Classic {
+            return Some(openapi::PluginApi::openapi());
         }
-        if self.profile != Profile::Classic {
-            doc.paths.paths.retain(|path, _| {
-                ![
-                    "/api/v1/auth/oidc/",
-                    "/api/v1/admin/oidc-role-grants",
-                    "/api/v1/tokens",
-                ]
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
-            });
+        let mut doc = openapi::CoreApi::openapi();
+        if self.managed_sessions() {
+            doc.merge(sessions::ManagedApi::openapi());
+        }
+        if self.profile != Profile::Core {
+            doc.merge(openapi::password(self.managed_sessions()));
+            doc.merge(openapi::TotpApi::openapi());
         }
         Some(doc)
     }
 
     /// Свои таблицы плагин привозит с собой.
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
-        if self.profile == Profile::Managed {
+        if self.managed_sessions() {
             &schema_sql::MANAGED
         } else {
             schema_sql::MIGRATIONS
@@ -260,66 +288,41 @@ impl Plugin for AuthPlugin {
     }
 
     fn routes(&self) -> axum::Router<AppState> {
-        let router = axum::Router::new()
-            .route("/auth/totp/status", get(handlers::totp_status))
-            .route("/auth/totp/setup", post(handlers::totp_setup))
-            .route("/auth/forgot-password", post(handlers::forgot_password))
-            .route(
-                "/auth/register/{token}",
-                get(handlers::register_info).post(handlers::register_with_meta),
-            )
-            .route("/auth/providers", get(oidc::providers))
+        let mut router = axum::Router::new()
             .route("/me", get(handlers::me_with_session))
             .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/me/timezone", put(handlers::set_my_timezone))
             .route("/roles", get(handlers::roles))
             .route("/users", get(handlers::users))
             .route("/users/{username}", get(handlers::user_profile))
-            .route(
-                "/admin/users",
-                get(user_admin::list_users).post(user_admin::create_user),
-            )
+            .route("/admin/users", get(user_admin::list_users))
             .route(
                 "/admin/users/{id}",
                 axum::routing::patch(user_admin::update_user).delete(user_admin::delete_user),
             )
-            .route("/admin/users/{id}/password", post(user_admin::set_password))
             .route("/admin/users/{id}/logins", get(user_admin::user_logins))
-            .route(
-                "/admin/users/{id}/totp-reset",
-                post(user_admin::reset_user_totp),
-            )
-            .route(
-                "/admin/registration-tokens",
-                get(user_admin::list_tokens).post(user_admin::create_token),
-            )
-            .route(
-                "/admin/registration-tokens/{id}",
-                delete(user_admin::delete_token),
-            )
             .route("/setup/state", get(setup::state))
             .route("/setup/status", get(setup::status))
             .route("/setup/complete", post(setup::complete));
-        if self.profile == Profile::Managed {
-            return router.merge(sessions::routes());
+        if self.managed_sessions() {
+            router = router.merge(sessions::routes());
+        } else {
+            router = router.route("/auth/logout", post(handlers::logout));
         }
-        let router = router
-            .route("/auth/login", post(handlers::login))
-            .route("/auth/login/totp", post(handlers::login_totp))
-            .route("/auth/totp/enable", post(handlers::totp_enable))
-            .route("/auth/totp/disable", post(handlers::totp_disable))
-            .route("/auth/logout", post(handlers::logout));
-        if self.profile == Profile::Local {
-            return router;
+        if self.profile == Profile::Core {
+            return router.route("/auth/providers", get(providers::available));
+        }
+        router = router
+            .route("/auth/providers", get(oidc::providers))
+            .merge(providers::password_routes(self.managed_sessions()))
+            .merge(providers::totp_routes(self.managed_sessions()));
+        if self.profile == Profile::Classic {
+            router = router
+                .merge(oidc::routes(false))
+                .merge(ApiTokenPlugin.routes())
+                .merge(OAuthPlugin.routes());
         }
         router
-            .merge(oidc::routes())
-            // API-токены (mytask_*) для агентов/интеграций.
-            .route("/tokens", get(api_token::list).post(api_token::create))
-            .route("/tokens/{id}", delete(api_token::revoke))
-            .route("/tokens/{id}/rotate", post(api_token::rotate))
-            // Вход внешнего приложения ИИ-помощника (OAuth code + PKCE).
-            .merge(oauth::routes())
     }
 }
 

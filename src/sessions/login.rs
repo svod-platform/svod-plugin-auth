@@ -30,6 +30,24 @@ use svod_kernel::{
 };
 use uuid::Uuid;
 
+pub(crate) fn password_routes() -> axum::Router<svod_kernel::AppState> {
+    use axum::routing::post;
+    axum::Router::new()
+        .route("/auth/login", post(password))
+        .route(
+            "/auth/password/change",
+            post(crate::password::change_password),
+        )
+}
+
+pub(crate) fn totp_routes() -> axum::Router<svod_kernel::AppState> {
+    use axum::routing::post;
+    axum::Router::new()
+        .route("/auth/login/totp", post(factor))
+        .route("/auth/totp/enable", post(enable))
+        .route("/auth/totp/disable", post(disable))
+}
+
 impl IntoResponse for AttemptError {
     fn into_response(self) -> Response {
         match self {
@@ -159,9 +177,10 @@ pub(super) async fn password(
     attempts.login(client.0, login).await?;
     let sessions = cx.platform.require::<Sessions>();
     let policy = cx.platform.require::<PasswordPolicy>();
+    let login_service = cx.platform.require::<crate::providers::PasswordLogin>();
     let hash = user
         .as_ref()
-        .map_or(&sessions.dummy_hash, |u| &u.password_hash);
+        .map_or(&login_service.dummy_hash, |u| &u.password_hash);
     let valid = policy.verify(req.password, hash.clone()).await?;
     if !valid || !user.as_ref().is_some_and(|u| u.active) {
         attempts.failed(login).await?;
@@ -178,6 +197,12 @@ pub(super) async fn password(
         .await?
         .is_some_and(|t| t.enabled)
     {
+        if cx.platform.get::<crate::TotpPlugin>().is_none() {
+            return Err(AppError::NotConfigured(
+                "Для учётной записи требуется модуль auth-totp".into(),
+            )
+            .into());
+        }
         let challenge = Challenge {
             sub: user.username,
             uid: user.id,

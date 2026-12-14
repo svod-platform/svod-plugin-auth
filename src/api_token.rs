@@ -306,6 +306,30 @@ impl ApiTokenResolver for TokenResolver {
         plaintext: &str,
         model: Option<Arc<svod_kernel::authz::RoleModel>>,
     ) -> Option<AuthUser> {
+        self.resolve_owner(plaintext, model, true).await
+    }
+}
+
+pub(crate) struct ManagedResolver(pub TokenResolver);
+
+#[async_trait::async_trait]
+impl ApiTokenResolver for ManagedResolver {
+    async fn resolve(
+        &self,
+        plaintext: &str,
+        model: Option<Arc<svod_kernel::authz::RoleModel>>,
+    ) -> Option<AuthUser> {
+        self.0.resolve_owner(plaintext, model, false).await
+    }
+}
+
+impl TokenResolver {
+    async fn resolve_owner(
+        &self,
+        plaintext: &str,
+        model: Option<Arc<svod_kernel::authz::RoleModel>>,
+        allow_builtin: bool,
+    ) -> Option<AuthUser> {
         let t = self
             .repo
             .find_api_token_by_hash(&hash_token(plaintext))
@@ -352,7 +376,8 @@ impl ApiTokenResolver for TokenResolver {
             // Учётка отключена — токен под ней больше не пускаем.
             Some(_) => return None,
             // Встроенные аккаунты строки в БД не имеют: остаётся снимок.
-            None => (t.username, t.owner_name, t.role),
+            None if allow_builtin => (t.username, t.owner_name, t.role),
+            None => return None,
         };
         Some(AuthUser {
             uid: t.user_id,
@@ -427,6 +452,12 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("permanent user missing"))?
                 .uid,
             "uid-1"
+        );
+        assert!(
+            ManagedResolver(resolver)
+                .resolve("mytask_permanent", None)
+                .await
+                .is_none()
         );
         Ok(())
     }

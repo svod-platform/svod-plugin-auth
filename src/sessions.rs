@@ -5,13 +5,9 @@ mod login;
 mod tests;
 mod transport;
 
-use crate::{
-    PasswordPolicy,
-    attempts::Attempts,
-    geoip::{ClientIp, GeoIp, SessionLocation},
-};
+use crate::geoip::{ClientIp, GeoIp, SessionLocation};
 use anyhow::{Context, ensure};
-pub(crate) use api::{ManagedApi, routes};
+pub(crate) use api::{ManagedApi, logout, routes};
 use axum::http::HeaderMap;
 use axum_extra::extract::cookie::CookieJar;
 use diesel::{
@@ -19,6 +15,7 @@ use diesel::{
     sql_types::{BigInt, Binary, Bool, Integer, Jsonb, Nullable, Text, Uuid as SqlUuid},
 };
 use diesel_async::{AsyncConnection, RunQueryDsl};
+pub(crate) use login::{password_routes, totp_routes};
 use std::sync::Arc;
 use svod_kernel::{
     error::{ApiResult, AppError},
@@ -76,10 +73,9 @@ CREATE TRIGGER svod_auth_totp_updated AFTER INSERT OR UPDATE OR DELETE ON user_t
 FOR EACH ROW EXECUTE FUNCTION svod_auth_factor_changed();";
 
 pub struct Sessions {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     policy: Policy,
     geo: Arc<GeoIp>,
-    dummy_hash: String,
 }
 svod_kernel::port!(Sessions, "AuthSessions");
 
@@ -90,7 +86,7 @@ pub struct Current {
     pub location: Option<SessionLocation>,
 }
 
-pub(crate) async fn install(platform: &mut Platform, storage: &Storage) -> anyhow::Result<()> {
+pub(crate) fn install(platform: &mut Platform, storage: &Storage) -> anyhow::Result<()> {
     ensure!(
         platform.get::<SessionLayerHost>().is_some(),
         "Managed auth requires a host with SessionLayer support"
@@ -98,18 +94,11 @@ pub(crate) async fn install(platform: &mut Platform, storage: &Storage) -> anyho
     let pool = storage.pool().context("Managed auth requires PostgreSQL")?;
     let secret = platform.require::<dyn Session>();
     let policy = Policy::from_env(secret.signing_secret(), platform.install().prod_mode)?;
-    let passwords = PasswordPolicy::from_env()?;
-    let dummy_hash =
-        tokio::task::spawn_blocking(|| password_auth::generate_hash(Uuid::new_v4().as_bytes()))
-            .await?;
     let sessions = Arc::new(Sessions {
         policy,
         pool: pool.clone(),
         geo: platform.require(),
-        dummy_hash,
     });
-    platform.provide(Arc::new(passwords));
-    platform.provide(Arc::new(Attempts::from_env(pool.clone())?));
     platform.provide::<dyn SessionLayer>(sessions.clone());
     platform.provide(sessions);
     Ok(())
@@ -150,6 +139,10 @@ fn agent(headers: &HeaderMap) -> Option<&str> {
 }
 
 impl Sessions {
+    pub(crate) fn secure(&self) -> bool {
+        self.policy.secure
+    }
+
     pub(crate) fn clear(&self, jar: CookieJar) -> CookieJar {
         self.policy.clear(jar)
     }

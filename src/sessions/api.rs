@@ -1,4 +1,4 @@
-use super::{Current, Sessions, login};
+use super::{Current, Sessions};
 use crate::{AuthCtx, geoip::SessionLocation};
 use axum::{
     Extension, Json,
@@ -23,15 +23,7 @@ use uuid::Uuid;
 pub(crate) fn routes() -> axum::Router<svod_kernel::AppState> {
     use axum::routing::{delete, get, post};
     axum::Router::new()
-        .route("/auth/login", post(login::password))
-        .route("/auth/login/totp", post(login::factor))
-        .route("/auth/totp/enable", post(login::enable))
-        .route("/auth/totp/disable", post(login::disable))
         .route("/auth/logout", post(logout))
-        .route(
-            "/auth/password/change",
-            post(crate::password::change_password),
-        )
         .route("/me/sessions", get(list))
         .route("/me/sessions/{id}", delete(revoke))
         .route("/me/sessions/logout-others", post(logout_others))
@@ -40,19 +32,8 @@ pub(crate) fn routes() -> axum::Router<svod_kernel::AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(
-        list,
-        revoke,
-        logout_others,
-        revoke_all,
-        crate::password::change_password
-    ),
-    components(schemas(
-        SessionView,
-        SessionPage,
-        Terminated,
-        crate::password::ChangePasswordRequest
-    ))
+    paths(list, revoke, logout_others, revoke_all),
+    components(schemas(SessionView, SessionPage, Terminated))
 )]
 pub(crate) struct ManagedApi;
 
@@ -186,7 +167,7 @@ impl Sessions {
     }
 }
 
-pub(super) async fn logout(
+pub(crate) async fn logout(
     State(cx): State<AuthCtx>,
     ext: Option<Extension<Current>>,
     jar: CookieJar,

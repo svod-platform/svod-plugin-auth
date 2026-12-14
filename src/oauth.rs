@@ -115,13 +115,23 @@ pub(crate) fn routes() -> Router<AppState> {
         .layer(Extension(Arc::new(Codes::default())))
 }
 
-#[derive(Deserialize)]
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(client_info, authorize, token),
+    components(schemas(AuthorizeRequest, TokenRequest))
+)]
+pub(crate) struct OAuthApi;
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ClientQuery {
     client_id: String,
     redirect_uri: String,
 }
 
 /// Для экрана согласия: как зовут приложение (и годится ли запрос вообще).
+#[utoipa::path(get,path="/api/v1/oauth/client",tag="auth",params(ClientQuery),
+    responses((status=200,body=Object),(status=400)))]
 async fn client_info(Query(q): Query<ClientQuery>) -> ApiResult<Json<serde_json::Value>> {
     let c = check(&q.client_id, &q.redirect_uri)?;
     Ok(Json(
@@ -129,7 +139,7 @@ async fn client_info(Query(q): Query<ClientQuery>) -> ApiResult<Json<serde_json:
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizeRequest {
     client_id: String,
@@ -144,6 +154,8 @@ struct AuthorizeRequest {
 
 /// Человек нажал «Разрешить». Только из сессии браузера: токен (в том числе
 /// выданный этим же входом) не может разрешать доступ сам себе.
+#[utoipa::path(post,path="/api/v1/oauth/authorize",tag="auth",request_body=AuthorizeRequest,
+    responses((status=200,body=Object),(status=400),(status=401),(status=403)))]
 async fn authorize(
     Extension(codes): Extension<Arc<Codes>>,
     headers: HeaderMap,
@@ -215,7 +227,7 @@ fn pkce_ok(verifier: &str, challenge: &str) -> bool {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest) == challenge
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct TokenRequest {
     grant_type: String,
     code: String,
@@ -243,6 +255,9 @@ fn server_error() -> Response {
 
 /// Обмен кода на токен. Ошибка настройки срока не расходует код;
 /// обычные отказы при обмене по-прежнему расходуют его.
+#[utoipa::path(post,path="/api/v1/oauth/token",tag="auth",
+    request_body(content=TokenRequest,content_type="application/x-www-form-urlencoded"),
+    responses((status=200,body=Object),(status=400)))]
 async fn token(
     State(cx): State<AuthCtx>,
     Extension(codes): Extension<Arc<Codes>>,

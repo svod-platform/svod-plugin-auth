@@ -34,6 +34,8 @@ use sha2::{Digest, Sha256};
 
 use svod_kernel::domain::access::Role;
 
+pub(crate) mod managed;
+
 pub(crate) fn provide(platform: &mut svod_kernel::platform::Platform) {
     platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(Arc::new(BearerResolver {
         users: platform.require::<dyn crate::store::UserRepo>(),
@@ -47,13 +49,27 @@ pub(crate) fn configure(settings: &svod_kernel::domain::settings::Settings) {
     tokio::spawn(init(cfg, secret, auto));
 }
 
-pub(crate) fn routes() -> axum::Router<svod_kernel::AppState> {
+pub(crate) fn routes(server_sessions: bool) -> axum::Router<svod_kernel::AppState> {
     use crate::user_admin;
     use axum::routing::{delete, get};
     axum::Router::new()
-        .route("/auth/oidc/login", get(login))
+        .route(
+            "/auth/oidc/login",
+            if server_sessions {
+                get(managed::login)
+            } else {
+                get(login)
+            },
+        )
         .route("/auth/oidc/callback", get(callback))
-        .route("/auth/oidc/logout", get(logout))
+        .route(
+            "/auth/oidc/logout",
+            if server_sessions {
+                axum::routing::post(managed::logout)
+            } else {
+                get(logout)
+            },
+        )
         .route(
             "/admin/oidc-role-grants",
             get(user_admin::list_oidc_grants).post(user_admin::create_oidc_grant),
@@ -154,6 +170,10 @@ async fn build_runtime(cfg: OidcConfig, secret: String) -> Option<Runtime> {
 /// Discovery при старте. Если OIDC выключен или Keycloak недоступен — остаётся
 /// только локальный вход (флаг `enabled()` = false).
 pub async fn init(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool) {
+    init_runtime(cfg, secret, auto_redirect, false).await;
+}
+
+async fn init_runtime(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool, managed: bool) {
     let _ = AUTO_REDIRECT.set(auto_redirect);
     let _ = SECRET.set(secret.clone());
     let rt = match cfg {
@@ -163,7 +183,7 @@ pub async fn init(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool) 
         }
         Some(cfg) => build_runtime(cfg, secret).await,
     };
-    if rt.is_some() && bearer_audience().is_empty() {
+    if !managed && rt.is_some() && bearer_audience().is_empty() {
         tracing::warn!(
             "Bearer-токены провайдера принимаются без проверки адресата: \
              задайте {АДРЕСАТ}, чтобы не пускать токены чужих приложений realm-а"
@@ -297,6 +317,10 @@ pub async fn providers() -> Json<AuthProviders> {
     responses((status = 303, description = "Редирект на Keycloak (или на /login?error при выключенном OIDC)"))
 )]
 pub async fn login(jar: CookieJar) -> Response {
+    start_login(jar, crate::handlers::cookie_secure())
+}
+
+fn start_login(jar: CookieJar, secure: bool) -> Response {
     let Some(rt) = rt() else {
         return Redirect::to("/login?error=oidc_disabled").into_response();
     };
@@ -327,7 +351,7 @@ pub async fn login(jar: CookieJar) -> Response {
         .path(TX_PATH)
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(crate::handlers::cookie_secure())
+        .secure(secure)
         .build();
     (jar.add(cookie), Redirect::to(&auth_url)).into_response()
 }
@@ -357,6 +381,7 @@ struct Jwk {
 
 #[derive(Deserialize)]
 struct IdClaims {
+    sub: Option<String>,
     preferred_username: String,
     name: Option<String>,
     #[serde(default)]
@@ -430,6 +455,16 @@ pub async fn callback(
         }
     };
 
+    if cx.platform.get::<crate::OidcPlugin>().is_some() {
+        return match managed::complete(&cx, &rt, &claims, client, &headers, jar.clone()).await {
+            Ok(jar) => finish_login(jar, token.id_token, &rt, managed::secure(&cx.platform)),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot establish OIDC session");
+                fail(jar, "user")
+            }
+        };
+    }
+
     // sub нашей сессии = preferred_username (= created_by в сидах), а не uuid sub.
     let name = claims
         .name
@@ -479,21 +514,7 @@ pub async fn callback(
             Err(e) => tracing::warn!("снимок личности в API-токенах не обновлён: {e}"),
         }
     }
-    // Журнал входа через ЕЛК (best-effort).
-    let ip = client.0.map(|ip| ip.to_string());
-    let (ua, browser, os) = crate::handlers::agent(&headers);
-    let _ = cx
-        .logins
-        .log_login_event(crate::store::LoginEventNew {
-            username: claims.preferred_username.clone(),
-            method: "oidc".into(),
-            success: true,
-            ip,
-            user_agent: ua,
-            browser,
-            os,
-        })
-        .await;
+    record_login(&cx, &claims.preferred_username, client, &headers).await;
     let role = Role::new(lu.role.clone());
     // uid актора = наш LocalUser.id — совпадает с тем, что кладёт Directory для
     // OIDC-юзера (source=oidc), чтобы uid→username резолвился. Логин сессии
@@ -504,17 +525,46 @@ pub async fn callback(
     else {
         return fail(jar, "session");
     };
+    finish_login(
+        jar.add(session),
+        token.id_token,
+        &rt,
+        crate::handlers::cookie_secure(),
+    )
+}
+
+async fn record_login(
+    cx: &crate::AuthCtx,
+    username: &str,
+    client: crate::geoip::ClientIp,
+    headers: &axum::http::HeaderMap,
+) {
+    let (user_agent, browser, os) = crate::handlers::agent(headers);
+    let _ = cx
+        .logins
+        .log_login_event(crate::store::LoginEventNew {
+            username: username.to_owned(),
+            method: "oidc".into(),
+            success: true,
+            ip: client.0.map(|ip| ip.to_string()),
+            user_agent,
+            browser,
+            os,
+        })
+        .await;
+}
+
+fn finish_login(jar: CookieJar, id_token: String, rt: &Runtime, secure: bool) -> Response {
     // id_token сохраняем для корректного выхода (end-session id_token_hint).
-    let id_cookie = Cookie::build((ID_COOKIE, token.id_token))
+    let id_cookie = Cookie::build((ID_COOKIE, id_token))
         .path(ID_PATH)
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(crate::handlers::cookie_secure())
+        .secure(secure)
         .build();
 
     let jar = jar
         .remove(Cookie::build(TX_COOKIE).path(TX_PATH).build())
-        .add(session)
         .add(id_cookie);
     (jar, Redirect::to(&rt.cfg.post_login_url)).into_response()
 }
@@ -526,6 +576,13 @@ pub async fn callback(
     responses((status = 303, description = "Редирект на end-session Keycloak или на страницу входа"))
 )]
 pub async fn logout(jar: CookieJar) -> Response {
+    end_session(
+        jar.remove(Cookie::build(crate::handlers::COOKIE).path("/").build()),
+        crate::handlers::cookie_secure(),
+    )
+}
+
+fn end_session(jar: CookieJar, secure: bool) -> Response {
     // Полный выход: гасим и нашу сессию, и сессию ЕЛК.
     //
     // Раньше гасили только свою. Сессия ЕЛК оставалась, и следующий человек за
@@ -533,9 +590,7 @@ pub async fn logout(jar: CookieJar) -> Response {
     // пароля. Единый вход ВШЭ общий, поэтому выход завершает его и в остальных
     // сервисах вуза — это осознанно, решение 05.10.2026.
     let id_token = jar.get(ID_COOKIE).map(|c| c.value().to_string());
-    let jar = jar
-        .remove(Cookie::build(crate::handlers::COOKIE).path("/").build())
-        .remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
+    let jar = jar.remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
     let to_elk = rt().and_then(|rt| {
         let end = rt.end_session_endpoint.as_deref()?;
         let state = uuid::Uuid::new_v4().simple().to_string();
@@ -554,7 +609,7 @@ pub async fn logout(jar: CookieJar) -> Response {
                 .path(TX_PATH)
                 .http_only(true)
                 .same_site(SameSite::Lax)
-                .secure(crate::handlers::cookie_secure())
+                .secure(secure)
                 .build();
             (jar.add(mark), Redirect::to(&url)).into_response()
         }
@@ -705,10 +760,16 @@ fn parse_audiences(v: Option<&str>) -> Vec<String> {
 /// Keycloak редка, а неизвестный `kid` мы всё равно перечитываем сразу.
 const JWKS_TTL: Duration = Duration::from_secs(3600);
 
-static JWKS_CACHE: RwLock<Option<(std::time::Instant, Arc<Vec<Jwk>>)>> = RwLock::new(None);
+struct KeyCache {
+    issuer: String,
+    retrieved: std::time::Instant,
+    keys: Arc<Vec<Jwk>>,
+}
+static JWKS_CACHE: RwLock<Option<KeyCache>> = RwLock::new(None);
 
 #[derive(Deserialize)]
 struct AccessClaims {
+    sub: Option<String>,
     /// Логин человека у провайдера. Ему должен соответствовать наш `username`.
     preferred_username: Option<String>,
     /// Запасной вариант, если провайдер не отдал логин.
@@ -721,10 +782,11 @@ struct AccessClaims {
 async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
     if !force
         && let Ok(g) = JWKS_CACHE.read()
-        && let Some((взято, keys)) = g.as_ref()
-        && взято.elapsed() < JWKS_TTL
+        && let Some(cache) = g.as_ref()
+        && cache.issuer == rt.cfg.issuer
+        && cache.retrieved.elapsed() < JWKS_TTL
     {
-        return Some(keys.clone());
+        return Some(cache.keys.clone());
     }
     let jwks: Jwks = rt
         .http
@@ -739,13 +801,21 @@ async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
         .ok()?;
     let keys = Arc::new(jwks.keys);
     if let Ok(mut g) = JWKS_CACHE.write() {
-        *g = Some((std::time::Instant::now(), keys.clone()));
+        *g = Some(KeyCache {
+            issuer: rt.cfg.issuer.clone(),
+            retrieved: std::time::Instant::now(),
+            keys: keys.clone(),
+        });
     }
     Some(keys)
 }
 
 /// Проверить access-token и достать из него логин. `None` — токен не наш.
-async fn verify_access_token(rt: &Runtime, token: &str) -> Option<AccessClaims> {
+async fn verify_access_token(
+    rt: &Runtime,
+    token: &str,
+    audiences: &[String],
+) -> Option<AccessClaims> {
     let header = jsonwebtoken::decode_header(token).ok()?;
     let kid = header.kid?;
     // Сначала из памяти; не нашли ключ — перечитываем и пробуем ещё раз.
@@ -757,7 +827,7 @@ async fn verify_access_token(rt: &Runtime, token: &str) -> Option<AccessClaims> 
     let dk = DecodingKey::from_rsa_components(&key.n, &key.e).ok()?;
 
     // Алгоритм наш, не из токена. Адресат — если задан, см. вводный комментарий.
-    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer, &bearer_audience()))
+    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer, audiences))
         .ok()
         .map(|d| d.claims)
 }
@@ -793,7 +863,7 @@ impl svod_kernel::session::OidcTokenResolver for BearerResolver {
             return None;
         }
         let rt = rt()?;
-        let claims = verify_access_token(&rt, bearer).await?;
+        let claims = verify_access_token(&rt, bearer, &bearer_audience()).await?;
         let логин = claims.preferred_username.or(claims.email)?;
 
         identity_of(self.users.as_ref(), &логин, model).await

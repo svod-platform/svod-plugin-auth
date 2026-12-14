@@ -1722,7 +1722,7 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
 /// Пять портов закрывает один объект: у них общая область согласованности —
 /// учётка, её второй фактор, её журнал входов и её роль из ЕЛК.
 /// Роль по умолчанию для новых пользователей — из модели ролей приложения.
-fn default_role(platform: &svod_kernel::platform::Platform) -> String {
+pub(crate) fn default_role(platform: &svod_kernel::platform::Platform) -> String {
     platform
         .get::<svod_kernel::authz::RoleModel>()
         .map(|m| m.default.to_string())

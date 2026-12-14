@@ -26,7 +26,7 @@ pub(super) struct Policy {
     header: Option<HeaderName>,
     path: String,
     domain: Option<String>,
-    secure: bool,
+    pub(super) secure: bool,
     same_site: SameSite,
     csrf: bool,
     pub idle: i32,
