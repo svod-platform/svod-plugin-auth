@@ -322,7 +322,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pkce_s256_по_rfc7636() {
+    fn pkce_s256_matches_rfc7636() {
         // Пример из приложения B RFC 7636.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert!(pkce_ok(
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn state_кодируется_и_не_ломает_адрес() {
+    fn state_is_url_encoded() {
         assert_eq!(enc("a b&c=d"), "a%20b%26c%3Dd");
     }
 
