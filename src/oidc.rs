@@ -139,7 +139,8 @@ pub async fn init(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool) 
              задайте {АДРЕСАТ}, чтобы не пускать токены чужих приложений realm-а"
         );
     }
-    *RT.write().unwrap() = rt.map(Arc::new);
+    *RT.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = rt.map(Arc::new);
 }
 
 /// Переинициализация при сохранении настроек ЕЛК в админке. Возвращает `Err`,
@@ -149,13 +150,15 @@ pub async fn reconfigure(cfg: Option<OidcConfig>) -> Result<(), String> {
     let secret = SECRET.get().cloned().unwrap_or_default();
     match cfg {
         None => {
-            *RT.write().unwrap() = None;
+            *RT.write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             tracing::info!("OIDC disabled via settings — local login");
             Ok(())
         }
         Some(cfg) => match build_runtime(cfg, secret).await {
             Some(r) => {
-                *RT.write().unwrap() = Some(Arc::new(r));
+                *RT.write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(r));
                 Ok(())
             }
             None => Err(
@@ -168,10 +171,14 @@ pub async fn reconfigure(cfg: Option<OidcConfig>) -> Result<(), String> {
 }
 
 pub fn enabled() -> bool {
-    RT.read().unwrap().is_some()
+    RT.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
 }
 fn rt() -> Option<Arc<Runtime>> {
-    RT.read().unwrap().clone()
+    RT.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn b64url(bytes: impl AsRef<[u8]>) -> String {
@@ -198,7 +205,12 @@ struct Tx {
     exp: u64,
 }
 
-fn encode_tx(rt: &Runtime, state: &str, nonce: &str, verifier: &str) -> String {
+fn encode_tx(
+    rt: &Runtime,
+    state: &str,
+    nonce: &str,
+    verifier: &str,
+) -> jsonwebtoken::errors::Result<String> {
     let tx = Tx {
         state: state.into(),
         nonce: nonce.into(),
@@ -210,7 +222,6 @@ fn encode_tx(rt: &Runtime, state: &str, nonce: &str, verifier: &str) -> String {
         &tx,
         &EncodingKey::from_secret(rt.secret.as_bytes()),
     )
-    .expect("jwt encode")
 }
 fn decode_tx(rt: &Runtime, token: &str) -> Option<Tx> {
     let v = Validation {
@@ -279,7 +290,10 @@ pub async fn login(jar: CookieJar) -> Response {
         e(&nonce),
         e(&challenge),
     );
-    let cookie = Cookie::build((TX_COOKIE, encode_tx(&rt, &state, &nonce, &verifier)))
+    let Ok(transaction) = encode_tx(&rt, &state, &nonce, &verifier) else {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let cookie = Cookie::build((TX_COOKIE, transaction))
         .path(TX_PATH)
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -334,6 +348,7 @@ pub async fn callback(
     axum::extract::State(cx): axum::extract::State<crate::AuthCtx>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    client: crate::geoip::ClientIp,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
     let Some(rt) = rt() else {
@@ -435,7 +450,8 @@ pub async fn callback(
         }
     }
     // Журнал входа через ЕЛК (best-effort).
-    let (ip, ua, browser, os) = crate::handlers::client_meta(&headers);
+    let ip = client.0.map(|ip| ip.to_string());
+    let (ua, browser, os) = crate::handlers::agent(&headers);
     let _ = cx
         .logins
         .log_login_event(crate::store::LoginEventNew {
@@ -453,13 +469,11 @@ pub async fn callback(
     // OIDC-юзера (source=oidc), чтобы uid→username резолвился. Логин сессии
     // (`sub`) остаётся preferred_username, как и прежде — домен пока читает его.
     let uid = lu.id.to_string();
-    let session = crate::handlers::session_cookie(
-        cx.session.as_ref(),
-        &uid,
-        &claims.preferred_username,
-        &name,
-        role,
-    );
+    let Ok(session) =
+        crate::handlers::issue_cookie(&cx, client, &uid, &claims.preferred_username, &name, role)
+    else {
+        return fail(jar, "session");
+    };
     // id_token сохраняем для корректного выхода (end-session id_token_hint).
     let id_cookie = Cookie::build((ID_COOKIE, token.id_token))
         .path(ID_PATH)
@@ -791,7 +805,11 @@ mod bearer_tests {
     use crate::pg::MemAuth;
     use crate::store::{LocalUserNew, UserRepo};
 
-    async fn test_store_with_user(username: &str, role: &str, active: bool) -> MemAuth {
+    async fn test_store_with_user(
+        username: &str,
+        role: &str,
+        active: bool,
+    ) -> anyhow::Result<MemAuth> {
         let m = MemAuth::default();
         let u = m
             .create_local_user(LocalUserNew {
@@ -802,8 +820,7 @@ mod bearer_tests {
                 password_hash: String::new(),
                 created_by: "тест".into(),
             })
-            .await
-            .unwrap();
+            .await?;
         if !active {
             m.update_local_user(
                 u.id,
@@ -813,10 +830,9 @@ mod bearer_tests {
                 u.role.clone(),
                 false,
             )
-            .await
-            .unwrap();
+            .await?;
         }
-        m
+        Ok(m)
     }
 
     /// Алгоритм задаём мы, а не токен. Иначе подделыватель объявит `alg: none`
@@ -848,7 +864,7 @@ mod bearer_tests {
     const МОДУЛЬ: &str = include_str!("../testdata/rsa_n.txt");
     const ИЗДАТЕЛЬ: &str = "https://auth.example/realms/x";
 
-    fn test_token(aud: serde_json::Value) -> String {
+    fn test_token(aud: serde_json::Value) -> jsonwebtoken::errors::Result<String> {
         let claims = serde_json::json!({
             "iss": ИЗДАТЕЛЬ,
             "exp": jsonwebtoken::get_current_timestamp() + 600,
@@ -860,72 +876,76 @@ mod bearer_tests {
             &claims,
             &EncodingKey::from_rsa_der(ЗАКРЫТЫЙ),
         )
-        .unwrap()
     }
 
-    fn accepts_token(t: &str, адресаты: &[&str]) -> bool {
+    fn accepts_token(t: &str, адресаты: &[&str]) -> jsonwebtoken::errors::Result<bool> {
         let адресаты: Vec<String> = адресаты.iter().map(|s| s.to_string()).collect();
-        decode::<AccessClaims>(
+        Ok(decode::<AccessClaims>(
             t,
-            &DecodingKey::from_rsa_components(МОДУЛЬ, "AQAB").unwrap(),
+            &DecodingKey::from_rsa_components(МОДУЛЬ, "AQAB")?,
             &validation(ИЗДАТЕЛЬ, &адресаты),
         )
-        .is_ok()
+        .is_ok())
     }
 
     #[test]
-    fn configured_audience_rejects_tokens_for_other_apps() {
+    fn configured_audience_rejects_tokens_for_other_apps() -> anyhow::Result<()> {
         let мой = "https://mcp.example/mcp";
         assert!(accepts_token(
-            &test_token(serde_json::json!(["account", мой])),
+            &test_token(serde_json::json!(["account", мой]))?,
             &[мой]
-        ));
-        assert!(accepts_token(&test_token(serde_json::json!(мой)), &[мой]));
+        )?);
+        assert!(accepts_token(&test_token(serde_json::json!(мой))?, &[мой])?);
         assert!(!accepts_token(
-            &test_token(serde_json::json!("account")),
+            &test_token(serde_json::json!("account"))?,
             &[мой]
-        ));
+        )?);
         assert!(!accepts_token(
-            &test_token(serde_json::json!(["account", "grafana"])),
+            &test_token(serde_json::json!(["account", "grafana"]))?,
             &[мой]
-        ));
+        )?);
+        Ok(())
     }
 
     #[test]
-    fn unconfigured_audience_accepts_any_recipient() {
+    fn unconfigured_audience_accepts_any_recipient() -> anyhow::Result<()> {
         assert!(accepts_token(
-            &test_token(serde_json::json!("account")),
+            &test_token(serde_json::json!("account"))?,
             &[]
-        ));
+        )?);
+        Ok(())
     }
 
     /// Главное ограничение: пускаем только своих. Провайдер может выдать токен
     /// кому угодно из своего каталога — у нас работают девять человек.
     #[tokio::test]
-    async fn unknown_user_is_denied() {
-        let m = test_store_with_user("badlord", "admin", true).await;
+    async fn unknown_user_is_denied() -> anyhow::Result<()> {
+        let m = test_store_with_user("badlord", "admin", true).await?;
         assert!(identity_of(&m, "посторонний", None).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn known_user_keeps_local_role() {
-        let m = test_store_with_user("h.salekh", "manager", true).await;
+    async fn known_user_keeps_local_role() -> anyhow::Result<()> {
+        let m = test_store_with_user("h.salekh", "manager", true).await?;
         let u = identity_of(&m, "h.salekh", None)
             .await
-            .expect("должен пройти");
+            .ok_or_else(|| anyhow::anyhow!("known user missing"))?;
         assert_eq!(u.sub, "h.salekh");
         assert_eq!(
             u.role.key(),
             "manager",
             "роль берём из НАШЕЙ учётки, а не из токена"
         );
+        Ok(())
     }
 
     /// Отключённая учётка не должна жить до истечения чужого токена.
     #[tokio::test]
-    async fn disabled_account_is_denied() {
-        let m = test_store_with_user("уволенный", "employee", false).await;
+    async fn disabled_account_is_denied() -> anyhow::Result<()> {
+        let m = test_store_with_user("уволенный", "employee", false).await?;
         assert!(identity_of(&m, "уволенный", None).await.is_none());
+        Ok(())
     }
 }
 
@@ -936,34 +956,39 @@ mod logout_tests {
     const END: &str = "https://saml.hse.ru/realms/hse/protocol/openid-connect/logout";
     const CB: &str = "https://aicatalog.hse.ru/api/v1/auth/oidc/callback";
 
-    fn query(url: &str) -> std::collections::HashMap<String, String> {
-        reqwest::Url::parse(url)
-            .unwrap()
+    fn query(url: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        Ok(reqwest::Url::parse(url)?
             .query_pairs()
             .into_owned()
-            .collect()
+            .collect())
     }
 
     #[test]
-    fn end_session_url_returns_to_callback_with_state_and_hint() {
-        let url = end_session_url(END, "rai", CB, Some("id.tok.en"), "s1").unwrap();
+    fn end_session_url_returns_to_callback_with_state_and_hint() -> anyhow::Result<()> {
+        let url = end_session_url(END, "rai", CB, Some("id.tok.en"), "s1")
+            .ok_or_else(|| anyhow::anyhow!("missing logout URL"))?;
         assert!(url.starts_with(END));
-        let q = query(&url);
+        let q = query(&url)?;
         assert_eq!(q["client_id"], "rai");
         // Другой адрес ЕЛК не примет: список адресов выхода = список колбэков.
         assert_eq!(q["post_logout_redirect_uri"], CB);
         assert_eq!(q["state"], "s1");
         // Без подсказки Keycloak спрашивает «Вы уверены?» при живой сессии.
         assert_eq!(q["id_token_hint"], "id.tok.en");
+        Ok(())
     }
 
     #[test]
-    fn end_session_url_without_id_token_still_logs_out() {
+    fn end_session_url_without_id_token_still_logs_out() -> anyhow::Result<()> {
         // Кука с id_token могла пропасть — выход всё равно идёт через ЕЛК,
         // пусть и с его страницей подтверждения.
-        let q = query(&end_session_url(END, "rai", CB, None, "s1").unwrap());
+        let q = query(
+            &end_session_url(END, "rai", CB, None, "s1")
+                .ok_or_else(|| anyhow::anyhow!("missing logout URL"))?,
+        )?;
         assert!(!q.contains_key("id_token_hint"));
         assert_eq!(q["post_logout_redirect_uri"], CB);
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Промежуточная локальная аутентификация (cookie + JWT).
 //! Базовые аккаунты захардкожены (демо). Шов под будущий Keycloak:
 //! на выходе — `AuthUser`, источник личности заменяется без правок хендлеров.
-use crate::AuthCtx;
+use crate::{
+    AuthCtx,
+    geoip::{ClientIp, GeoIp, SessionLocation},
+};
 use std::sync::OnceLock;
 
 use axum::Json;
@@ -113,12 +116,20 @@ pub fn init_from_env(
     install: svod_kernel::platform::Install,
     model: Option<&svod_kernel::authz::RoleModel>,
 ) -> anyhow::Result<JwtSession> {
+    init_profile(install, model, false)
+}
+
+pub(crate) fn init_profile(
+    install: svod_kernel::platform::Install,
+    model: Option<&svod_kernel::authz::RoleModel>,
+    local_only: bool,
+) -> anyhow::Result<JwtSession> {
     use svod_kernel::config::{flag, secret_var, str_var};
 
     let prod = install.prod_mode;
     let secret = match secret_var("AUTH_SECRET").filter(|s| !s.trim().is_empty()) {
         Some(s) => s,
-        None if prod => anyhow::bail!(
+        None if prod || local_only => anyhow::bail!(
             "AUTH_SECRET must be set to a strong secret in production \
              (PROD_MODE=true); refusing to start with the dev default"
         ),
@@ -128,7 +139,7 @@ pub fn init_from_env(
         str_var("BOOTSTRAP_ADMIN_USER"),
         secret_var("BOOTSTRAP_ADMIN_PASSWORD"),
     ) {
-        (Some(u), Some(p)) => {
+        (Some(u), Some(p)) if !local_only => {
             let configured = str_var("BOOTSTRAP_ADMIN_ROLE");
             Some((u, p, bootstrap_role(model, configured.as_deref())?))
         }
@@ -145,7 +156,12 @@ pub fn init_from_env(
         flag("COOKIE_SECURE"),
         model.map(|m| m.default).unwrap_or("reader"),
     );
-    Ok(JwtSession::new(secret))
+    let session = JwtSession::new(secret);
+    Ok(if local_only {
+        session.process_local()
+    } else {
+        session
+    })
 }
 
 /// Секрет для разработки. Экран первичной настройки проверяет, что в проде
@@ -245,7 +261,11 @@ mod role_tests {
 }
 
 fn auth_state() -> &'static AuthState {
-    AUTH.get().expect("auth не инициализирован")
+    static EMPTY: AuthState = AuthState {
+        accounts: Vec::new(),
+        local_login_enabled: false,
+    };
+    AUTH.get().unwrap_or(&EMPTY)
 }
 
 // Клеймы промежуточного pre-2FA токена (короткоживущий, на том же секрете, что
@@ -268,7 +288,30 @@ pub fn session_cookie(
     name: &str,
     role: Role,
 ) -> Cookie<'static> {
-    Cookie::build((COOKIE, session.encode(uid, sub, name, role)))
+    cookie(session.encode(uid, sub, name, role))
+}
+
+pub(crate) fn issue_cookie(
+    cx: &AuthCtx,
+    client: ClientIp,
+    uid: &str,
+    sub: &str,
+    name: &str,
+    role: Role,
+) -> ApiResult<Cookie<'static>> {
+    let location = client
+        .0
+        .and_then(|ip| cx.platform.require::<GeoIp>().lookup(ip));
+    let token = cx
+        .platform
+        .require::<JwtSession>()
+        .issue(uid, sub, name, role, location)
+        .map_err(svod_kernel::storage::internal)?;
+    Ok(cookie(token))
+}
+
+fn cookie(token: String) -> Cookie<'static> {
+    Cookie::build((COOKIE, token))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -303,6 +346,16 @@ pub struct UserInfo {
     /// бы определением с другого.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    #[serde(flatten)]
+    pub user: UserInfo,
+    pub uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_location: Option<SessionLocation>,
 }
 
 /// Роль продукта в справочнике для клиента: машинный идентификатор и подписи.
@@ -470,7 +523,17 @@ pub fn client_meta(
         .and_then(|s| s.split(',').next())
         .map(|s| s.trim().to_string())
         .or_else(|| hv("x-real-ip").map(str::to_string));
-    let ua = hv("user-agent").map(str::to_string);
+    let (ua, browser, os) = agent(headers);
+    (ip, ua, browser, os)
+}
+
+pub(crate) fn agent(headers: &HeaderMap) -> (Option<String>, Option<String>, Option<String>) {
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let (browser, os) = match ua.as_deref().and_then(|u| {
         woothee::parser::Parser::new()
             .parse(u)
@@ -479,7 +542,7 @@ pub fn client_meta(
         Some((b, o)) => (Some(b), Some(o)),
         None => (None, None),
     };
-    (ip, ua, browser, os)
+    (ua, browser, os)
 }
 
 /// Порог антиперебора: N неудачных попыток за окно (минут) → временная блокировка.
@@ -496,13 +559,15 @@ pub async fn login(
     State(cx): State<AuthCtx>,
     jar: CookieJar,
     headers: HeaderMap,
+    client: ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<(CookieJar, Json<LoginResponse>)> {
     if !local_login_enabled() {
         // Самописный вход отключён — только ЕЛК/Keycloak.
         return Err(AppError::Forbidden);
     }
-    let (ip, ua, browser, os) = client_meta(&headers);
+    let ip = client.0.map(|ip| ip.to_string());
+    let (ua, browser, os) = agent(&headers);
     let ident = req.username.trim().to_string();
 
     // Антиперебор: слишком много неудач за окно — блокируем (не проверяя пароль).
@@ -582,7 +647,7 @@ pub async fn login(
         && t.enabled
     {
         return Ok((
-            jar.add(pre2fa_cookie(cx.session.as_ref(), &username)),
+            jar.add(pre2fa_cookie(cx.session.as_ref(), &username)?),
             Json(LoginResponse {
                 user: None,
                 two_factor_required: true,
@@ -603,7 +668,7 @@ pub async fn login(
             os,
         })
         .await;
-    let cookie = session_cookie(cx.session.as_ref(), &uid, &username, &name, role.clone());
+    let cookie = issue_cookie(&cx, client, &uid, &username, &name, role.clone())?;
     Ok((
         jar.add(cookie),
         Json(LoginResponse {
@@ -615,10 +680,10 @@ pub async fn login(
 
 // ── Двухфакторная аутентификация (TOTP) ─────────────────────────
 const PRE2FA_COOKIE: &str = "pre2fa";
-const PRE2FA_ROLE: &str = "__pre2fa__"; // маркер: токен только для шага 2FA, не сессия
+pub(crate) const PRE2FA_ROLE: &str = "__pre2fa__";
 
 /// Короткоживущая (5 мин) cookie после успешного пароля, но до второго фактора.
-fn pre2fa_cookie(session: &dyn Session, sub: &str) -> Cookie<'static> {
+fn pre2fa_cookie(session: &dyn Session, sub: &str) -> ApiResult<Cookie<'static>> {
     let claims = Claims {
         sub: sub.to_string(),
         name: String::new(),
@@ -630,13 +695,13 @@ fn pre2fa_cookie(session: &dyn Session, sub: &str) -> Cookie<'static> {
         &claims,
         &EncodingKey::from_secret(session.signing_secret().as_bytes()),
     )
-    .expect("jwt encode");
-    Cookie::build((PRE2FA_COOKIE, token))
+    .map_err(svod_kernel::storage::internal)?;
+    Ok(Cookie::build((PRE2FA_COOKIE, token))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(cookie_secure())
-        .build()
+        .build())
 }
 
 /// Достать логин из pre2fa-cookie (валидная подпись + маркер + не истёк).
@@ -809,12 +874,14 @@ pub async fn login_totp(
     State(cx): State<AuthCtx>,
     jar: CookieJar,
     headers: HeaderMap,
+    client: ClientIp,
     Json(req): Json<TotpCodeRequest>,
 ) -> ApiResult<(CookieJar, Json<LoginResponse>)> {
     let Some(username) = decode_pre2fa(cx.session.as_ref(), &jar) else {
         return Err(AppError::Unauthorized);
     };
-    let (ip, ua, browser, os) = client_meta(&headers);
+    let ip = client.0.map(|ip| ip.to_string());
+    let (ua, browser, os) = agent(&headers);
     let t = cx.totp_repo.get_user_totp(&username).await?;
     let ok = match &t {
         Some(t) if t.enabled => {
@@ -846,13 +913,14 @@ pub async fn login_totp(
     };
     let jar = jar
         .remove(Cookie::build(PRE2FA_COOKIE).path("/").build())
-        .add(session_cookie(
-            cx.session.as_ref(),
+        .add(issue_cookie(
+            &cx,
+            client,
             &uid,
             &username,
             &name,
             role.clone(),
-        ));
+        )?);
     Ok((
         jar,
         Json(LoginResponse {
@@ -865,7 +933,10 @@ pub async fn login_totp(
 #[utoipa::path(post, path = "/api/v1/auth/logout", tag = "auth",
     description = "Выход — очищает cookie-сессию.",
     responses((status = 200)))]
-pub async fn logout(jar: CookieJar) -> CookieJar {
+pub async fn logout(State(cx): State<AuthCtx>, jar: CookieJar) -> CookieJar {
+    if let Some(cookie) = jar.get(COOKIE) {
+        cx.platform.require::<JwtSession>().revoke(cookie.value());
+    }
     // path должен совпадать с установленным при логине, иначе cookie не удалится.
     jar.remove(Cookie::build(COOKIE).path("/").build())
 }
@@ -907,6 +978,7 @@ pub async fn register_info(
 pub async fn register(
     State(cx): State<AuthCtx>,
     jar: CookieJar,
+    client: ClientIp,
     Path(token): Path<String>,
     Json(req): Json<RegisterRequest>,
 ) -> ApiResult<(CookieJar, Json<UserInfo>)> {
@@ -945,7 +1017,7 @@ pub async fn register(
     match created {
         Ok(u) => {
             let uid = u.id.to_string();
-            let cookie = session_cookie(cx.session.as_ref(), &uid, &username, &name, role.clone());
+            let cookie = issue_cookie(&cx, client, &uid, &username, &name, role.clone())?;
             Ok((
                 jar.add(cookie),
                 Json(info(&username, &name, role, email_of(&username))),
@@ -1023,50 +1095,45 @@ pub async fn forgot_password(
 #[utoipa::path(
     get, path = "/api/v1/me", tag = "auth",
     description = "Текущий пользователь сессии (профиль и роль); 401 для гостя.",
-    responses((status = 200, body = UserInfo), (status = 401))
+    responses((status = 200, body = SessionInfo), (status = 401))
 )]
 pub async fn me(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<UserInfo>> {
+    jar: CookieJar,
+) -> ApiResult<Json<SessionInfo>> {
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    // Логин берём из СПРАВОЧНИКА по стабильному uid, а не из того, что принёс
-    // предъявитель. У сессии они совпадают, а у API-токена `sub` — снимок на
-    // момент выпуска: после смены логина он устаревает, и /me начинал отдавать
-    // имя, которого остальной API уже не знает. Агенты честно брали логин
-    // отсюда (описания инструментов прямо велят) и получали «пользователь не
-    // найден» на первом же шаге.
-    let user = match svod_kernel::directory::entries_of(&cx.platform)
-        .await
-        .into_iter()
-        .find(|e| e.uid == user.uid)
-    {
-        Some(e) => svod_kernel::domain::access::AuthUser {
-            sub: e.username,
-            name: e.name,
-            ..user
-        },
-        None => user,
-    };
-    // Email/аватар: встроенные аккаунты — из справочника (аватара нет),
-    // локальные — из БД по логину (одним проходом).
-    // Пояс — оттуда же: браузер по нему решает, сообщать ли свой определённый.
-    let (email, avatar, tz) = match email_of(&user.sub) {
-        Some(e) => (Some(e), None, None),
-        None => cx
+    let session_location = jar.get(COOKIE).and_then(|cookie| {
+        cx.platform
+            .require::<JwtSession>()
+            .location(cookie.value(), user.uid())
+    });
+    let profile = if let Some(email) = email_of(&user.sub) {
+        info(&user.sub, &user.name, user.role, Some(email))
+    } else {
+        let local = cx
             .users
-            .list_local_users()
-            .await
-            .ok()
-            .and_then(|us| us.into_iter().find(|u| u.username == user.sub))
-            .map(|u| (u.email, u.avatar_url, u.timezone))
-            .unwrap_or((None, None, None)),
+            .find_local_user_by_uid(user.uid())
+            .await?
+            .filter(|u| u.active)
+            .ok_or(AppError::Unauthorized)?;
+        let mut profile = info_av(
+            &local.username,
+            &local.name,
+            user.role,
+            local.email,
+            local.avatar_url,
+        );
+        profile.timezone = local.timezone.filter(|z| !z.trim().is_empty());
+        profile
     };
-    let mut info = info_av(&user.sub, &user.name, user.role.clone(), email, avatar);
-    info.timezone = tz.filter(|z| !z.trim().is_empty());
-    Ok(Json(info))
+    Ok(Json(SessionInfo {
+        user: profile,
+        uid: user.uid,
+        session_location,
+    }))
 }
 
 /// Справочник учёток (для выбора при выдаче персонального доступа и т.п.).
@@ -1249,7 +1316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timezone_preserves_case_and_aliases() {
+    fn timezone_preserves_case_and_aliases() -> anyhow::Result<()> {
         for name in [
             "Europe/Moscow",
             "UTC",
@@ -1257,10 +1324,10 @@ mod tests {
             "US/Eastern",
             "Europe/Kiev",
         ] {
-            assert_eq!(parse_timezone(Some(name)).unwrap().as_deref(), Some(name));
+            assert_eq!(parse_timezone(Some(name))?.as_deref(), Some(name));
         }
         assert_eq!(
-            parse_timezone(Some("  US/Eastern ")).unwrap().as_deref(),
+            parse_timezone(Some("  US/Eastern "))?.as_deref(),
             Some("US/Eastern")
         );
         for name in [
@@ -1275,7 +1342,8 @@ mod tests {
                 Err(AppError::BadRequest(_))
             ));
         }
-        assert_eq!(parse_timezone(None).unwrap(), None);
-        assert_eq!(parse_timezone(Some(" \t")).unwrap(), None);
+        assert_eq!(parse_timezone(None)?, None);
+        assert_eq!(parse_timezone(Some(" \t"))?, None);
+        Ok(())
     }
 }

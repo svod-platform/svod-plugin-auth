@@ -61,6 +61,30 @@ fn production_ready(f: &SetupFlags) -> bool {
         && (!f.prod_mode || f.cors_locked)
 }
 
+async fn admin_flags(
+    cx: &AuthCtx,
+    user: &svod_kernel::domain::access::AuthUser,
+) -> ApiResult<SetupFlags> {
+    if !user.can(svod_kernel::authz::caps::ADMIN) {
+        return Err(AppError::Forbidden);
+    }
+    let mut f = flags()?;
+    if !f.admin_access && f.local_login {
+        f.admin_access = cx
+            .users
+            .find_local_user_by_uid(user.uid())
+            .await?
+            .is_some_and(|u| {
+                u.active
+                    && u.source == "local"
+                    && user.model.as_ref().is_some_and(|model| {
+                        model.has_cap(&u.role, svod_kernel::authz::caps::ADMIN)
+                    })
+            });
+    }
+    Ok(f)
+}
+
 async fn is_completed(cx: &AuthCtx) -> ApiResult<bool> {
     Ok(cx
         .settings
@@ -122,10 +146,7 @@ pub async fn status(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupStatus>> {
-    if !user.can(svod_kernel::authz::caps::ADMIN) {
-        return Err(AppError::Forbidden);
-    }
-    let f = flags()?;
+    let f = admin_flags(&cx, &user).await?;
     let completed = is_completed(&cx).await?;
     // Есть ли в реестре объекты — знает владелец объектов, спрашиваем через шов.
     let registry_empty = svod_kernel::suggestions::values(&cx.platform, "object")
@@ -161,10 +182,7 @@ pub async fn complete(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupState>> {
-    if !user.can(svod_kernel::authz::caps::ADMIN) {
-        return Err(AppError::Forbidden);
-    }
-    let f = flags()?;
+    let f = admin_flags(&cx, &user).await?;
     if !production_ready(&f) {
         return Err(AppError::Conflict(
             "Не выполнены ключевые требования прода — завершение недоступно".into(),

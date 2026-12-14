@@ -151,6 +151,8 @@ pub struct LoginEventView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::geoip::SessionLocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
@@ -171,6 +173,7 @@ impl LoginEventView {
             method: e.method,
             success: e.success,
             ip: e.ip,
+            location: None,
             browser: e.browser,
             os: e.os,
             user_agent: e.user_agent,

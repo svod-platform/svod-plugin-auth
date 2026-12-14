@@ -12,6 +12,7 @@
 mod accounts;
 pub mod api_token;
 pub mod dto;
+pub mod geoip;
 pub mod handlers;
 mod jwt;
 mod oauth;
@@ -85,7 +86,18 @@ pub use handlers::{
 pub use oidc::OidcConfig;
 
 /// Плагин аутентификации и учётных записей.
-pub struct AuthPlugin;
+pub struct AuthPlugin {
+    local_only: bool,
+}
+
+#[allow(non_upper_case_globals)]
+pub const AuthPlugin: AuthPlugin = AuthPlugin { local_only: false };
+
+impl AuthPlugin {
+    pub const fn local() -> Self {
+        Self { local_only: true }
+    }
+}
 
 #[async_trait::async_trait]
 impl Plugin for AuthPlugin {
@@ -102,26 +114,33 @@ impl Plugin for AuthPlugin {
             default_enabled: true,
             requires: &[
                 Storage::NAME,
-                <dyn store::UserRepo as Port>::NAME,
-                <dyn store::LoginEventRepo as Port>::NAME,
-                <dyn store::TotpRepo as Port>::NAME,
-                <dyn store::RegistrationRepo as Port>::NAME,
-                <dyn store::OidcGrantRepo as Port>::NAME,
                 <dyn svod_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
-            provides: &[],
+            provides: &[
+                <dyn svod_kernel::session::Session>::NAME,
+                <dyn svod_kernel::directory::Directory>::NAME,
+                <dyn store::UserRepo>::NAME,
+                <dyn store::LoginEventRepo>::NAME,
+                <dyn store::TotpRepo>::NAME,
+                <dyn store::RegistrationRepo>::NAME,
+                <dyn store::OidcGrantRepo>::NAME,
+                <dyn store::ApiTokenRepo>::NAME,
+                geoip::GeoIp::NAME,
+            ],
             features: &[],
         }
     }
 
     fn configure(&self, platform: &AppState, settings: &svod_kernel::domain::settings::Settings) {
-        self.apply(settings);
+        if !self.local_only {
+            self.apply(settings);
+        }
         // Состояние первичной настройки (экран First Setup) собирает сам вход:
         // это его экран. Раньше десять флагов для него заполняла оболочка —
         // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
         let i = platform.install();
-        let admin_access =
-            settings.oidc_configured() || crate::handlers::has_bootstrap_admin() || i.demo_data;
+        let oidc = !self.local_only && settings.oidc_configured();
+        let admin_access = oidc || crate::handlers::has_bootstrap_admin() || i.demo_data;
         crate::setup::init(crate::setup::SetupFlags {
             database: i.database,
             strong_auth_secret: crate::handlers::strong_secret(
@@ -129,7 +148,7 @@ impl Plugin for AuthPlugin {
                     .get::<dyn svod_kernel::session::Session>()
                     .as_deref(),
             ),
-            oidc: settings.oidc_configured(),
+            oidc,
             demo_data: i.demo_data,
             cors_locked: i.cors_locked,
             prod_mode: i.prod_mode,
@@ -138,7 +157,7 @@ impl Plugin for AuthPlugin {
             esb: settings.esb_configured(),
             local_login: crate::handlers::local_login_enabled(),
         });
-        if !crate::handlers::local_login_enabled() && !settings.oidc_configured() {
+        if !crate::handlers::local_login_enabled() && !oidc {
             tracing::warn!("DISABLE_LOCAL_LOGIN set but OIDC is off — no login method available!");
         }
     }
@@ -154,12 +173,19 @@ impl Plugin for AuthPlugin {
         // Механизм сессии — служба приложения: секрет читает плагин входа (он
         // владеет входом), а разбирает cookie ядро. Раньше секрет лежал в
         // глобальном `OnceLock`, общем на процесс.
-        let session = crate::handlers::init_from_env(
+        let geo = tokio::task::spawn_blocking(geoip::GeoIp::from_env).await??;
+        platform.provide(Arc::new(geo));
+        let session = Arc::new(handlers::init_profile(
             platform.install(),
             platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
-        )?;
-        platform.provide::<dyn svod_kernel::session::Session>(std::sync::Arc::new(session));
-        accounts::provide(&storage, platform, directory_entries);
+            self.local_only,
+        )?);
+        platform.provide::<dyn svod_kernel::session::Session>(session.clone());
+        platform.provide(session);
+        accounts::provide(&storage, platform);
+        if self.local_only {
+            return Ok(());
+        }
         // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
         // `Authorization: Bearer mytask_…`, когда есть эта служба.
         platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
@@ -181,7 +207,19 @@ impl Plugin for AuthPlugin {
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
-        Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
+        let mut doc = <openapi::PluginApi as utoipa::OpenApi>::openapi();
+        if self.local_only {
+            doc.paths.paths.retain(|path, _| {
+                ![
+                    "/api/v1/auth/oidc/",
+                    "/api/v1/admin/oidc-role-grants",
+                    "/api/v1/tokens",
+                ]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            });
+        }
+        Some(doc)
     }
 
     /// Свои таблицы плагин привозит с собой.
@@ -190,7 +228,7 @@ impl Plugin for AuthPlugin {
     }
 
     fn routes(&self) -> axum::Router<AppState> {
-        axum::Router::new()
+        let router = axum::Router::new()
             .route("/auth/login", post(handlers::login))
             .route("/auth/login/totp", post(handlers::login_totp))
             .route("/auth/totp/status", get(handlers::totp_status))
@@ -204,9 +242,6 @@ impl Plugin for AuthPlugin {
                 get(handlers::register_info).post(handlers::register),
             )
             .route("/auth/providers", get(oidc::providers))
-            .route("/auth/oidc/login", get(oidc::login))
-            .route("/auth/oidc/callback", get(oidc::callback))
-            .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
             .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/me/timezone", put(handlers::set_my_timezone))
@@ -235,6 +270,16 @@ impl Plugin for AuthPlugin {
                 "/admin/registration-tokens/{id}",
                 delete(user_admin::delete_token),
             )
+            .route("/setup/state", get(setup::state))
+            .route("/setup/status", get(setup::status))
+            .route("/setup/complete", post(setup::complete));
+        if self.local_only {
+            return router;
+        }
+        router
+            .route("/auth/oidc/login", get(oidc::login))
+            .route("/auth/oidc/callback", get(oidc::callback))
+            .route("/auth/oidc/logout", get(oidc::logout))
             .route(
                 "/admin/oidc-role-grants",
                 get(user_admin::list_oidc_grants).post(user_admin::create_oidc_grant),
@@ -243,9 +288,6 @@ impl Plugin for AuthPlugin {
                 "/admin/oidc-role-grants/{id}",
                 delete(user_admin::delete_oidc_grant),
             )
-            .route("/setup/state", get(setup::state))
-            .route("/setup/status", get(setup::status))
-            .route("/setup/complete", post(setup::complete))
             // API-токены (mytask_*) для агентов/интеграций.
             .route("/tokens", get(api_token::list).post(api_token::create))
             .route("/tokens/{id}", delete(api_token::revoke))

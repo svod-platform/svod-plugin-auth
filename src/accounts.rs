@@ -6,27 +6,21 @@ use svod_kernel::{
     storage::Storage,
 };
 
-pub(crate) fn provide(
-    storage: &Storage,
-    platform: &mut Platform,
-    builtins: fn() -> Vec<DirectoryEntry>,
-) {
+pub(crate) fn provide(storage: &Storage, platform: &mut Platform) {
     crate::pg::provide(storage, platform);
     platform.provide::<dyn Directory>(Arc::new(AccountsDirectory {
         users: platform.require::<dyn UserRepo>(),
-        builtins,
     }));
 }
 
 struct AccountsDirectory {
     users: Arc<dyn UserRepo>,
-    builtins: fn() -> Vec<DirectoryEntry>,
 }
 
 #[async_trait::async_trait]
 impl Directory for AccountsDirectory {
     async fn entries(&self) -> Vec<DirectoryEntry> {
-        let mut out = (self.builtins)();
+        let mut out = crate::directory_entries();
         if let Ok(local) = self.users.list_local_users().await {
             out.extend(
                 local

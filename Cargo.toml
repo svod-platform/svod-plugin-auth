@@ -15,7 +15,8 @@ exclude = ["testdata"]
 # остаётся в ЯДРЕ — её дёргает каждый хендлер каталога и любого другого плагина,
 # и она обязана работать независимо от того, включён этот плагин или нет.
 [dependencies]
-svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
+maxminddb = "0.34"
 # Оповещение админов о заявке на регистрацию — тип и порт уведомлений.
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }

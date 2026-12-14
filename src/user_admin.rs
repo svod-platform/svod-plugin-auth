@@ -225,6 +225,11 @@ pub async fn update_user(
         .update_local_user(id, new_username, name, email, role, req.active)
         .await?
         .ok_or(AppError::NotFound)?;
+    if !updated.active || target.role != updated.role || target.username != updated.username {
+        cx.platform
+            .require::<crate::jwt::JwtSession>()
+            .revoke_user(id);
+    }
     // Личность в API-токенах — снимок на момент создания, и он не следил за
     // учёткой: после переименования `/me` по токену показывал прежний логин, а
     // после смены роли понижённый администратор сохранял прежние права, пока
@@ -282,10 +287,19 @@ pub async fn user_logins(
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?;
     let events = cx.logins.list_login_events(&target.username, 100).await?;
+    let geo = cx.platform.require::<crate::geoip::GeoIp>();
     Ok(Json(
         events
             .into_iter()
-            .map(crate::dto::LoginEventView::of)
+            .map(|event| {
+                let mut view = crate::dto::LoginEventView::of(event);
+                view.location = view
+                    .ip
+                    .as_deref()
+                    .and_then(|s| s.parse().ok())
+                    .and_then(|ip| geo.lookup(ip));
+                view
+            })
             .collect(),
     ))
 }
@@ -310,6 +324,9 @@ pub async fn reset_user_totp(
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?;
     cx.totp_repo.delete_user_totp(&target.username).await?;
+    cx.platform
+        .require::<crate::jwt::JwtSession>()
+        .revoke_user(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -330,6 +347,9 @@ pub async fn set_password(
     check_password(&req.password)?;
     let hash = password_auth::generate_hash(&req.password);
     if cx.users.set_local_user_password(id, hash).await? {
+        cx.platform
+            .require::<crate::jwt::JwtSession>()
+            .revoke_user(id);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound)
@@ -363,6 +383,9 @@ pub async fn delete_user(
         ));
     }
     if cx.users.delete_local_user(id).await? {
+        cx.platform
+            .require::<crate::jwt::JwtSession>()
+            .revoke_user(id);
         if let Some(u) = target {
             notify_user_changed(&cx, &u.username, &user);
         }

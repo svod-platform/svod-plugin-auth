@@ -171,7 +171,7 @@ async fn authorize(
     );
     let now = Timestamp::now();
     {
-        let mut m = codes.0.lock().unwrap();
+        let mut m = codes.0.lock().map_err(svod_kernel::storage::internal)?;
         m.retain(|_, p| p.expires > now);
         m.insert(
             code.clone(),
@@ -264,7 +264,9 @@ async fn exchange_code(
     client: Option<&Client>,
 ) -> Response {
     let (p, c, ttl_secs, expires, now) = {
-        let mut m = codes.0.lock().unwrap();
+        let Ok(mut m) = codes.0.lock() else {
+            return server_error();
+        };
         let Entry::Occupied(entry) = m.entry(req.code) else {
             return oauth_error("invalid_grant", "код неизвестен или уже использован");
         };
@@ -376,63 +378,58 @@ mod tests {
         }
     }
 
-    async fn response_json(response: Response) -> serde_json::Value {
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        serde_json::from_slice(&body).unwrap()
+    async fn response_json(response: Response) -> anyhow::Result<serde_json::Value> {
+        let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+        Ok(serde_json::from_slice(&body)?)
     }
 
-    #[test]
-    fn token_exchange_keeps_code_on_ttl_overflow() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let repo = crate::pg::MemAuth::default();
-                let (codes, mut client) = exchange_fixture();
+    #[tokio::test]
+    async fn token_exchange_keeps_code_on_ttl_overflow() -> anyhow::Result<()> {
+        let repo = crate::pg::MemAuth::default();
+        let (codes, mut client) = exchange_fixture();
 
-                for ttl in [
-                    "1000000000",          // Выход за диапазон Timestamp.
-                    "9223372036854775807", // Переполнение при переводе часов в секунды.
-                    "9223372036854775808", // Переполнение при чтении часов.
-                ] {
-                    client.ttl_hours = Some(ttl.into());
-                    let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
-                    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "{ttl}");
-                    assert_eq!(response_json(res).await, json!({ "error": "server_error" }));
-                }
+        for ttl in [
+            "1000000000",          // Выход за диапазон Timestamp.
+            "9223372036854775807", // Переполнение при переводе часов в секунды.
+            "9223372036854775808", // Переполнение при чтении часов.
+        ] {
+            client.ttl_hours = Some(ttl.into());
+            let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "{ttl}");
+            assert_eq!(
+                response_json(res).await?,
+                json!({ "error": "server_error" })
+            );
+        }
 
-                client.ttl_hours = None;
-                let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
-                assert_eq!(res.status(), StatusCode::OK);
-                let body = response_json(res).await;
-                assert_eq!(body["expires_in"], json!(28_800));
-                assert_eq!(body["token_type"], json!("Bearer"));
-                assert_eq!(body["scope"], json!(SCOPE_DRAFTS));
-                let secret = body["access_token"].as_str().unwrap();
-                let tokens = repo.list_api_tokens("user").await.unwrap();
-                assert_eq!(tokens.len(), 1);
-                assert_eq!(tokens[0].token_hash, hash_token(secret));
-                assert!(tokens[0].expires_at.is_some());
-            });
+        client.ttl_hours = None;
+        let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = response_json(res).await?;
+        assert_eq!(body["expires_in"], json!(28_800));
+        assert_eq!(body["token_type"], json!("Bearer"));
+        assert_eq!(body["scope"], json!(SCOPE_DRAFTS));
+        let secret = body["access_token"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("access token missing"))?;
+        let tokens = repo.list_api_tokens("user").await?;
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].token_hash, hash_token(secret));
+        assert!(tokens[0].expires_at.is_some());
+        Ok(())
     }
 
-    #[test]
-    fn token_exchange_consumes_code_on_invalid_verifier() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let repo = crate::pg::MemAuth::default();
-                let (codes, client) = exchange_fixture();
+    #[tokio::test]
+    async fn token_exchange_consumes_code_on_invalid_verifier() -> anyhow::Result<()> {
+        let repo = crate::pg::MemAuth::default();
+        let (codes, client) = exchange_fixture();
 
-                let res = exchange_code(&repo, &codes, request("другой"), Some(&client)).await;
-                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-                assert_eq!(response_json(res).await["error"], json!("invalid_grant"));
-                let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
-                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-                assert_eq!(response_json(res).await["error"], json!("invalid_grant"));
-            });
+        let res = exchange_code(&repo, &codes, request("другой"), Some(&client)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(res).await?["error"], json!("invalid_grant"));
+        let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(res).await?["error"], json!("invalid_grant"));
+        Ok(())
     }
 }
