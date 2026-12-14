@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 
 use crate::dto::{ForgotPasswordRequest, RegisterInfo, RegisterRequest};
 use crate::store::{LocalUserNew, LoginEventNew};
-use crate::user_admin::{check_password, norm_username};
+use crate::user_admin::norm_username;
 use sha2::{Digest, Sha256};
 use svod_kernel::datetime::utc_rfc3339;
 use svod_kernel::domain::access::Role;
@@ -439,7 +439,7 @@ pub struct TotpEnableResponse {
     pub recovery_codes: Vec<String>,
 }
 
-fn info(user_sub: &str, name: &str, role: Role, email: Option<String>) -> UserInfo {
+pub(crate) fn info(user_sub: &str, name: &str, role: Role, email: Option<String>) -> UserInfo {
     info_av(user_sub, name, role, email, None)
 }
 
@@ -553,7 +553,7 @@ const LOGIN_WINDOW_MIN: i64 = 15;
     post, path = "/api/v1/auth/login", tag = "auth",
     description = "Локальный вход по логину/паролю (принимает логин ИЛИ почту) — ставит cookie-сессию.",
     request_body = LoginRequest,
-    responses((status = 200, body = LoginResponse), (status = 401))
+    responses((status = 200, body = LoginResponse), (status = 401), (status = 403), (status = 409), (status = 429))
 )]
 pub async fn login(
     State(cx): State<AuthCtx>,
@@ -643,7 +643,7 @@ pub async fn login(
 
     // Второй фактор включён — вход НЕ завершаем: ставим короткоживущую pre2fa-cookie,
     // фронт запрашивает код и дергает /auth/login/totp. Успех журналируем на шаге 2.
-    if let Ok(Some(t)) = cx.totp_repo.get_user_totp(&username).await
+    if let Some(t) = cx.totp_repo.get_user_totp(&username).await?
         && t.enabled
     {
         return Ok((
@@ -727,7 +727,7 @@ fn gen_recovery_codes(n: usize) -> Vec<String> {
 }
 
 /// Нормализованный sha256-хэш резервного кода (регистр/дефисы не важны).
-fn hash_recovery(code: &str) -> String {
+pub(crate) fn hash_recovery(code: &str) -> String {
     let norm = code.trim().to_uppercase().replace('-', "");
     Sha256::digest(norm.as_bytes())
         .iter()
@@ -868,7 +868,7 @@ pub async fn totp_disable(
     post, path = "/api/v1/auth/login/totp", tag = "auth",
     description = "Шаг 2 входа: код второго фактора (из приложения или резервный). Нужна pre2fa-cookie.",
     request_body = TotpCodeRequest,
-    responses((status = 200, body = LoginResponse), (status = 401))
+    responses((status = 200, body = LoginResponse), (status = 401), (status = 403), (status = 409), (status = 429))
 )]
 pub async fn login_totp(
     State(cx): State<AuthCtx>,
@@ -982,6 +982,25 @@ pub async fn register(
     Path(token): Path<String>,
     Json(req): Json<RegisterRequest>,
 ) -> ApiResult<(CookieJar, Json<UserInfo>)> {
+    register_with_meta(
+        State(cx),
+        jar,
+        client,
+        HeaderMap::new(),
+        Path(token),
+        Json(req),
+    )
+    .await
+}
+
+pub(crate) async fn register_with_meta(
+    State(cx): State<AuthCtx>,
+    jar: CookieJar,
+    client: ClientIp,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    Json(req): Json<RegisterRequest>,
+) -> ApiResult<(CookieJar, Json<UserInfo>)> {
     let username = norm_username(&req.username)?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
@@ -993,7 +1012,6 @@ pub async fn register(
         .as_deref()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    check_password(&req.password)?;
     // Атомарно занимаем токен (одноразовость + срок). Роль берём из токена.
     let role_key = cx
         .registration
@@ -1003,6 +1021,13 @@ pub async fn register(
             AppError::BadRequest("Ссылка недействительна, уже использована или истекла".into())
         })?;
     let role = Role::new(role_key.clone());
+    let password_hash = match crate::PasswordPolicy::for_new_user(&cx, req.password).await {
+        Ok(hash) => hash,
+        Err(error) => {
+            cx.registration.release_registration_token(&token).await?;
+            return Err(error);
+        }
+    };
     let created = cx
         .users
         .create_local_user(LocalUserNew {
@@ -1010,18 +1035,27 @@ pub async fn register(
             name: name.clone(),
             email,
             role: role_key,
-            password_hash: password_auth::generate_hash(&req.password),
+            password_hash,
             created_by: "регистрация по ссылке".into(),
         })
         .await;
     match created {
         Ok(u) => {
-            let uid = u.id.to_string();
-            let cookie = issue_cookie(&cx, client, &uid, &username, &name, role.clone())?;
-            Ok((
-                jar.add(cookie),
-                Json(info(&username, &name, role, email_of(&username))),
-            ))
+            let jar = if let Some(sessions) = cx.platform.get::<crate::sessions::Sessions>() {
+                sessions
+                    .establish(jar, &headers, client, u.id, "registration", 0)
+                    .await?
+            } else {
+                jar.add(issue_cookie(
+                    &cx,
+                    client,
+                    &u.id.to_string(),
+                    &username,
+                    &name,
+                    role.clone(),
+                )?)
+            };
+            Ok((jar, Json(info(&username, &name, role, email_of(&username)))))
         }
         Err(e) => {
             // Логин занят / иная ошибка — освобождаем токен, чтобы ссылка не «сгорела».
@@ -1102,14 +1136,26 @@ pub async fn me(
     CurrentUser(user): CurrentUser,
     jar: CookieJar,
 ) -> ApiResult<Json<SessionInfo>> {
+    me_with_session(State(cx), CurrentUser(user), jar, None).await
+}
+
+pub(crate) async fn me_with_session(
+    State(cx): State<AuthCtx>,
+    CurrentUser(user): CurrentUser,
+    jar: CookieJar,
+    current: Option<axum::Extension<crate::sessions::Current>>,
+) -> ApiResult<Json<SessionInfo>> {
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    let session_location = jar.get(COOKIE).and_then(|cookie| {
-        cx.platform
-            .require::<JwtSession>()
-            .location(cookie.value(), user.uid())
-    });
+    let session_location = match current {
+        Some(axum::Extension(session)) => session.location,
+        None => jar.get(COOKIE).and_then(|cookie| {
+            cx.platform
+                .require::<JwtSession>()
+                .location(cookie.value(), user.uid())
+        }),
+    };
     let profile = if let Some(email) = email_of(&user.sub) {
         info(&user.sub, &user.name, user.role, Some(email))
     } else {

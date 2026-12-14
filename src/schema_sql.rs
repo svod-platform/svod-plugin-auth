@@ -165,6 +165,16 @@ WHERE expires_at > TIMESTAMPTZ '9999-12-30 22:00:00.999999+00';",
     ),
 ];
 
+pub(crate) static MANAGED: std::sync::LazyLock<Vec<Migration>> = std::sync::LazyLock::new(|| {
+    let mut migrations = MIGRATIONS.to_vec();
+    migrations.extend([
+        Migration::new("2026-12-14-010000_auth_sessions", crate::sessions::SQL),
+        Migration::new("2026-12-14-010001_auth_passwords", crate::password::SQL),
+        Migration::new("2026-12-14-010002_auth_attempts", crate::attempts::SQL),
+    ]);
+    migrations
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

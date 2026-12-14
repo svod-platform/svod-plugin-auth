@@ -4,13 +4,11 @@
 //! и восстановление пароля, журнал входов, админку пользователей и выдачи ролей,
 //! мастер первичной настройки.
 //!
-//! **Что НЕ здесь и почему.** Проверка сессии — экстрактор `CurrentUser` и разбор
-//! JWT-cookie — живёт в ЯДРЕ (`svod_kernel::session`). Её дёргает каждый
-//! хендлер каталога и любого другого плагина, поэтому она обязана работать
-//! независимо от включённости этого плагина: выключение «способов войти» не должно
-//! ронять уже выданные сессии и всё приложение.
+//! `CurrentUser` остаётся контрактом ядра. Выбор JWT или проверки сессии
+//! в общей базе принадлежит продукту, а не вызывающим его обработчикам.
 mod accounts;
 pub mod api_token;
+mod attempts;
 pub mod dto;
 pub mod geoip;
 pub mod handlers;
@@ -18,8 +16,11 @@ mod jwt;
 mod oauth;
 pub mod oidc;
 pub mod openapi;
+mod password;
+pub use password::PasswordPolicy;
 pub mod pg;
 mod schema_sql;
+pub mod sessions;
 pub mod setup;
 pub mod store;
 pub mod totp;
@@ -87,15 +88,49 @@ pub use oidc::OidcConfig;
 
 /// Плагин аутентификации и учётных записей.
 pub struct AuthPlugin {
-    local_only: bool,
+    profile: Profile,
+}
+
+const MANAGED_PORTS: &[&str] = &[
+    <dyn svod_kernel::session::Session>::NAME,
+    <dyn svod_kernel::directory::Directory>::NAME,
+    <dyn store::UserRepo>::NAME,
+    <dyn store::LoginEventRepo>::NAME,
+    <dyn store::TotpRepo>::NAME,
+    <dyn store::RegistrationRepo>::NAME,
+    <dyn store::OidcGrantRepo>::NAME,
+    <dyn store::ApiTokenRepo>::NAME,
+    geoip::GeoIp::NAME,
+    <dyn svod_kernel::session::SessionLayer>::NAME,
+    PasswordPolicy::NAME,
+    sessions::Sessions::NAME,
+    attempts::Attempts::NAME,
+];
+const BASE_PORTS: &[&str] = MANAGED_PORTS.split_at(MANAGED_PORTS.len() - 4).0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Classic,
+    Local,
+    Managed,
 }
 
 #[allow(non_upper_case_globals)]
-pub const AuthPlugin: AuthPlugin = AuthPlugin { local_only: false };
+pub const AuthPlugin: AuthPlugin = AuthPlugin {
+    profile: Profile::Classic,
+};
 
 impl AuthPlugin {
     pub const fn local() -> Self {
-        Self { local_only: true }
+        Self {
+            profile: Profile::Local,
+        }
+    }
+
+    pub const fn managed() -> Self {
+        Self {
+            profile: Profile::Managed,
+        }
     }
 }
 
@@ -116,30 +151,24 @@ impl Plugin for AuthPlugin {
                 Storage::NAME,
                 <dyn svod_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
-            provides: &[
-                <dyn svod_kernel::session::Session>::NAME,
-                <dyn svod_kernel::directory::Directory>::NAME,
-                <dyn store::UserRepo>::NAME,
-                <dyn store::LoginEventRepo>::NAME,
-                <dyn store::TotpRepo>::NAME,
-                <dyn store::RegistrationRepo>::NAME,
-                <dyn store::OidcGrantRepo>::NAME,
-                <dyn store::ApiTokenRepo>::NAME,
-                geoip::GeoIp::NAME,
-            ],
+            provides: if self.profile == Profile::Managed {
+                MANAGED_PORTS
+            } else {
+                BASE_PORTS
+            },
             features: &[],
         }
     }
 
     fn configure(&self, platform: &AppState, settings: &svod_kernel::domain::settings::Settings) {
-        if !self.local_only {
-            self.apply(settings);
+        if self.profile == Profile::Classic {
+            oidc::configure(settings);
         }
         // Состояние первичной настройки (экран First Setup) собирает сам вход:
         // это его экран. Раньше десять флагов для него заполняла оболочка —
         // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
         let i = platform.install();
-        let oidc = !self.local_only && settings.oidc_configured();
+        let oidc = self.profile == Profile::Classic && settings.oidc_configured();
         let admin_access = oidc || crate::handlers::has_bootstrap_admin() || i.demo_data;
         crate::setup::init(crate::setup::SetupFlags {
             database: i.database,
@@ -178,12 +207,15 @@ impl Plugin for AuthPlugin {
         let session = Arc::new(handlers::init_profile(
             platform.install(),
             platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
-            self.local_only,
+            self.profile != Profile::Classic,
         )?);
         platform.provide::<dyn svod_kernel::session::Session>(session.clone());
         platform.provide(session);
         accounts::provide(&storage, platform);
-        if self.local_only {
+        if self.profile == Profile::Managed {
+            sessions::install(platform, &storage).await?;
+        }
+        if self.profile != Profile::Classic {
             return Ok(());
         }
         // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
@@ -194,21 +226,17 @@ impl Plugin for AuthPlugin {
                 users: platform.require::<dyn store::UserRepo>(),
             },
         ));
-        // Резолвер Bearer-токенов провайдера входа: под ним в API ходят внешние
-        // клиенты OAuth (ChatGPT и подобные) — каждый под своей учёткой, а не
-        // под общим API-токеном администратора.
-        platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(std::sync::Arc::new(
-            oidc::BearerResolver {
-                users: platform.require::<dyn store::UserRepo>(),
-            },
-        ));
+        oidc::provide(platform);
 
         Ok(())
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
         let mut doc = <openapi::PluginApi as utoipa::OpenApi>::openapi();
-        if self.local_only {
+        if self.profile == Profile::Managed {
+            doc.merge(<sessions::ManagedApi as utoipa::OpenApi>::openapi());
+        }
+        if self.profile != Profile::Classic {
             doc.paths.paths.retain(|path, _| {
                 ![
                     "/api/v1/auth/oidc/",
@@ -224,25 +252,24 @@ impl Plugin for AuthPlugin {
 
     /// Свои таблицы плагин привозит с собой.
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
-        schema_sql::MIGRATIONS
+        if self.profile == Profile::Managed {
+            &schema_sql::MANAGED
+        } else {
+            schema_sql::MIGRATIONS
+        }
     }
 
     fn routes(&self) -> axum::Router<AppState> {
         let router = axum::Router::new()
-            .route("/auth/login", post(handlers::login))
-            .route("/auth/login/totp", post(handlers::login_totp))
             .route("/auth/totp/status", get(handlers::totp_status))
             .route("/auth/totp/setup", post(handlers::totp_setup))
-            .route("/auth/totp/enable", post(handlers::totp_enable))
-            .route("/auth/totp/disable", post(handlers::totp_disable))
             .route("/auth/forgot-password", post(handlers::forgot_password))
-            .route("/auth/logout", post(handlers::logout))
             .route(
                 "/auth/register/{token}",
-                get(handlers::register_info).post(handlers::register),
+                get(handlers::register_info).post(handlers::register_with_meta),
             )
             .route("/auth/providers", get(oidc::providers))
-            .route("/me", get(handlers::me))
+            .route("/me", get(handlers::me_with_session))
             .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/me/timezone", put(handlers::set_my_timezone))
             .route("/roles", get(handlers::roles))
@@ -273,21 +300,20 @@ impl Plugin for AuthPlugin {
             .route("/setup/state", get(setup::state))
             .route("/setup/status", get(setup::status))
             .route("/setup/complete", post(setup::complete));
-        if self.local_only {
+        if self.profile == Profile::Managed {
+            return router.merge(sessions::routes());
+        }
+        let router = router
+            .route("/auth/login", post(handlers::login))
+            .route("/auth/login/totp", post(handlers::login_totp))
+            .route("/auth/totp/enable", post(handlers::totp_enable))
+            .route("/auth/totp/disable", post(handlers::totp_disable))
+            .route("/auth/logout", post(handlers::logout));
+        if self.profile == Profile::Local {
             return router;
         }
         router
-            .route("/auth/oidc/login", get(oidc::login))
-            .route("/auth/oidc/callback", get(oidc::callback))
-            .route("/auth/oidc/logout", get(oidc::logout))
-            .route(
-                "/admin/oidc-role-grants",
-                get(user_admin::list_oidc_grants).post(user_admin::create_oidc_grant),
-            )
-            .route(
-                "/admin/oidc-role-grants/{id}",
-                delete(user_admin::delete_oidc_grant),
-            )
+            .merge(oidc::routes())
             // API-токены (mytask_*) для агентов/интеграций.
             .route("/tokens", get(api_token::list).post(api_token::create))
             .route("/tokens/{id}", delete(api_token::revoke))
@@ -326,21 +352,5 @@ fn or_default(v: &str, default: &str) -> String {
         default.to_string()
     } else {
         t.to_string()
-    }
-}
-
-impl AuthPlugin {
-    /// Применить настройки: пересобрать клиента ЕЛК. Секрет подписи и признак
-    /// авто-перехода приходят из окружения — они относятся к запуску, а не к
-    /// редактируемым настройкам.
-    fn apply(&self, s: &svod_kernel::domain::settings::Settings) {
-        let cfg = oidc_config(s);
-        let secret = std::env::var("AUTH_SECRET").unwrap_or_default();
-        let auto = std::env::var("DISABLE_OIDC_AUTO_REDIRECT")
-            .map(|v| !matches!(v.trim(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(true);
-        tokio::spawn(async move {
-            oidc::init(cfg, secret, auto).await;
-        });
     }
 }

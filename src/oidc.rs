@@ -34,6 +34,36 @@ use sha2::{Digest, Sha256};
 
 use svod_kernel::domain::access::Role;
 
+pub(crate) fn provide(platform: &mut svod_kernel::platform::Platform) {
+    platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(Arc::new(BearerResolver {
+        users: platform.require::<dyn crate::store::UserRepo>(),
+    }));
+}
+
+pub(crate) fn configure(settings: &svod_kernel::domain::settings::Settings) {
+    let cfg = crate::oidc_config(settings);
+    let secret = std::env::var("AUTH_SECRET").unwrap_or_default();
+    let auto = !svod_kernel::config::flag("DISABLE_OIDC_AUTO_REDIRECT");
+    tokio::spawn(init(cfg, secret, auto));
+}
+
+pub(crate) fn routes() -> axum::Router<svod_kernel::AppState> {
+    use crate::user_admin;
+    use axum::routing::{delete, get};
+    axum::Router::new()
+        .route("/auth/oidc/login", get(login))
+        .route("/auth/oidc/callback", get(callback))
+        .route("/auth/oidc/logout", get(logout))
+        .route(
+            "/admin/oidc-role-grants",
+            get(user_admin::list_oidc_grants).post(user_admin::create_oidc_grant),
+        )
+        .route(
+            "/admin/oidc-role-grants/{id}",
+            delete(user_admin::delete_oidc_grant),
+        )
+}
+
 const TX_COOKIE: &str = "oidc_tx";
 const TX_PATH: &str = "/api/v1/auth/oidc";
 /// id_token хранится для end-session (id_token_hint при выходе).

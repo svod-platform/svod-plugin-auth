@@ -24,7 +24,7 @@ use svod_kernel::domain::access::AuthUser;
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
 
-fn require_admin(user: &AuthUser) -> ApiResult<()> {
+pub(crate) fn require_admin(user: &AuthUser) -> ApiResult<()> {
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
@@ -142,7 +142,7 @@ pub async fn create_user(
         return Err(AppError::BadRequest("Имя обязательно".into()));
     }
     let role = valid_role(user.model.as_deref(), &req.role)?;
-    check_password(&req.password)?;
+    let password_hash = crate::PasswordPolicy::for_new_user(&cx, req.password).await?;
     let email = req
         .email
         .map(|e| e.trim().to_string())
@@ -154,7 +154,7 @@ pub async fn create_user(
             name,
             email,
             role,
-            password_hash: password_auth::generate_hash(&req.password),
+            password_hash,
             created_by: user.sub.clone(),
         })
         .await?;
@@ -344,6 +344,14 @@ pub async fn set_password(
     Json(req): Json<SetPasswordRequest>,
 ) -> ApiResult<StatusCode> {
     require_admin(&user)?;
+    if let Some(policy) = cx.platform.get::<crate::PasswordPolicy>() {
+        let storage = cx.platform.require::<svod_kernel::storage::Storage>();
+        let pool = storage
+            .pool()
+            .ok_or_else(|| AppError::NotConfigured("Требуется PostgreSQL".into()))?;
+        policy.change(pool, id, None, req.password).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     check_password(&req.password)?;
     let hash = password_auth::generate_hash(&req.password);
     if cx.users.set_local_user_password(id, hash).await? {

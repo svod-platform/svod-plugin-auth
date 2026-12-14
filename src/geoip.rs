@@ -118,6 +118,7 @@ impl GeoIp {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ClientIp(pub Option<IpAddr>);
 
 impl FromRequestParts<AppState> for ClientIp {
