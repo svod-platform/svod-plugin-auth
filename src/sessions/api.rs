@@ -32,7 +32,7 @@ pub(crate) fn routes() -> axum::Router<svod_kernel::AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(list, revoke, logout_others, revoke_all),
+    paths(logout, list, revoke, logout_others, revoke_all),
     components(schemas(SessionView, SessionPage, Terminated))
 )]
 pub(crate) struct ManagedApi;
@@ -166,6 +166,9 @@ impl Sessions {
         .map_err(internal)
     }
 }
+
+#[utoipa::path(post, path = "/api/v1/auth/logout", tag = "auth",
+    description = "Завершить текущую серверную сессию.", responses((status = 200), (status = 403)))]
 
 pub(crate) async fn logout(
     State(cx): State<AuthCtx>,

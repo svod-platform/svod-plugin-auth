@@ -47,12 +47,7 @@ svod_kernel::port!(PasswordPolicy, "PasswordPolicy");
 
 impl PasswordPolicy {
     pub(crate) async fn for_new_user(cx: &crate::AuthCtx, password: String) -> ApiResult<String> {
-        if let Some(policy) = cx.platform.get::<Self>() {
-            policy.hash(password).await
-        } else {
-            crate::user_admin::check_password(&password)?;
-            Ok(password_auth::generate_hash(password))
-        }
+        cx.platform.require::<Self>().hash(password).await
     }
 
     pub fn from_env() -> anyhow::Result<Self> {

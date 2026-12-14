@@ -95,8 +95,7 @@ pub struct ApiTokenView {
     pub expires_at: Option<Timestamp>,
     #[schema(value_type = String, format = DateTime)]
     pub created_at: Timestamp,
-    /// Унаследованный токен (перенесён из прежней системы): работает, но требует
-    /// ротации. Фронт показывает бейдж и кнопку «Ротировать».
+    /// Импортированный токен не даёт доступа. Владелец может заменить его после входа.
     pub legacy: bool,
     /// Последнее использование. По нему владелец нескольких токенов понимает,
     /// какой из них сейчас в деле: секрет в базе не хранится, сравнить не с чем.
@@ -292,13 +291,11 @@ pub async fn rotate(
 /// пишем. Для ответа на вопрос «каким токеном сейчас ходят» точности хватает.
 const TOUCH_EVERY_MIN: i64 = 5;
 
-/// Реализация ядрового порта: bearer `mytask_…` → личность из снимка токена.
+/// Bearer-токен разрешается в активную учётную запись по UUID владельца.
 pub struct TokenResolver {
     pub repo: Arc<dyn ApiTokenRepo>,
-    /// Справочник учёток: личность берём отсюда по стабильному uid.
     pub users: Arc<dyn crate::store::UserRepo>,
 }
-
 #[async_trait::async_trait]
 impl ApiTokenResolver for TokenResolver {
     async fn resolve(
@@ -306,40 +303,13 @@ impl ApiTokenResolver for TokenResolver {
         plaintext: &str,
         model: Option<Arc<svod_kernel::authz::RoleModel>>,
     ) -> Option<AuthUser> {
-        self.resolve_owner(plaintext, model, true).await
-    }
-}
-
-pub(crate) struct ManagedResolver(pub TokenResolver);
-
-#[async_trait::async_trait]
-impl ApiTokenResolver for ManagedResolver {
-    async fn resolve(
-        &self,
-        plaintext: &str,
-        model: Option<Arc<svod_kernel::authz::RoleModel>>,
-    ) -> Option<AuthUser> {
-        self.0.resolve_owner(plaintext, model, false).await
-    }
-}
-
-impl TokenResolver {
-    async fn resolve_owner(
-        &self,
-        plaintext: &str,
-        model: Option<Arc<svod_kernel::authz::RoleModel>>,
-        allow_builtin: bool,
-    ) -> Option<AuthUser> {
         let t = self
             .repo
             .find_api_token_by_hash(&hash_token(plaintext))
             .await
             .ok()
             .flatten()?;
-        // Просроченный — не пускаем.
-        if let Some(exp) = t.expires_at
-            && exp <= Timestamp::now()
-        {
+        if t.legacy || t.expires_at.is_some_and(|exp| exp <= Timestamp::now()) {
             return None;
         }
         // Отметка использования — с загрублением до TOUCH_EVERY и в фоне: она
@@ -365,25 +335,15 @@ impl TokenResolver {
         // `/notifications` (ключ — логин) отдавал пустой список тому же
         // человеку. Роль тоже обновляем: понижение в правах должно доходить до
         // выданных токенов, иначе отобранный доступ живёт до отзыва токена.
-        let fresh = self
-            .users
-            .find_local_user_by_uid(&t.user_id)
-            .await
-            .ok()
-            .flatten();
-        let (sub, name, role) = match fresh {
-            Some(u) if u.active => (u.username, u.name, u.role),
-            // Учётка отключена — токен под ней больше не пускаем.
-            Some(_) => return None,
-            // Встроенные аккаунты строки в БД не имеют: остаётся снимок.
-            None if allow_builtin => (t.username, t.owner_name, t.role),
-            None => return None,
-        };
+        let owner = self.users.find_local_user_by_uid(&t.user_id).await.ok()??;
+        if !owner.active {
+            return None;
+        }
         Some(AuthUser {
             uid: t.user_id,
-            sub,
-            name,
-            role: Role::new(role),
+            sub: owner.username,
+            name: owner.name,
+            role: Role::new(owner.role),
             model,
         })
     }
@@ -429,36 +389,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_bearer_is_rejected() -> anyhow::Result<()> {
+    async fn bearer_requires_a_live_token_and_active_owner() -> anyhow::Result<()> {
+        use crate::store::{LocalUserNew, UserRepo};
         let repo = Arc::new(MemAuth::default());
+        let user = repo
+            .create_local_user(LocalUserNew {
+                username: "ivanov".into(),
+                name: "Ivan".into(),
+                email: None,
+                role: "member".into(),
+                password_hash: String::new(),
+                created_by: "test".into(),
+            })
+            .await?;
+        let uid = user.id.to_string();
         let resolver = TokenResolver {
             repo: repo.clone(),
             users: repo.clone(),
         };
-        let mut token = new_token("uid-1", "ivanov", "author");
+        let mut token = new_token(&uid, "old-login", "old-role");
         token.token_hash = hash_token("mytask_expired");
         token.expires_at = Some(Timestamp::UNIX_EPOCH);
         repo.create_api_token(token).await?;
-
-        let mut token = new_token("uid-1", "ivanov", "author");
+        let mut token = new_token(&uid, "old-login", "old-role");
         token.token_hash = hash_token("mytask_permanent");
         repo.create_api_token(token).await?;
+        let mut token = new_token("builtin", "builtin", "admin");
+        token.token_hash = hash_token("mytask_orphaned");
+        repo.create_api_token(token).await?;
 
+        let actual = resolver
+            .resolve("mytask_permanent", None)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("active owner missing"))?;
+        assert_eq!(actual.uid, uid);
+        assert_eq!(actual.sub, "ivanov");
+        assert!(actual.role.is("member"));
         assert!(resolver.resolve("mytask_expired", None).await.is_none());
-        assert_eq!(
-            resolver
-                .resolve("mytask_permanent", None)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("permanent user missing"))?
-                .uid,
-            "uid-1"
-        );
-        assert!(
-            ManagedResolver(resolver)
-                .resolve("mytask_permanent", None)
-                .await
-                .is_none()
-        );
+        assert!(resolver.resolve("mytask_orphaned", None).await.is_none());
+        repo.update_local_user(user.id, user.username, user.name, None, user.role, false)
+            .await?;
+        assert!(resolver.resolve("mytask_permanent", None).await.is_none());
         Ok(())
     }
 
@@ -494,7 +465,7 @@ mod tests {
         expected["lastUsedAt"] = json!(at);
         assert_eq!(to_value(&view)?, expected);
 
-        let spec = to_value(crate::openapi::PluginApi::openapi())?;
+        let spec = to_value(crate::openapi::TokenApi::openapi())?;
         let schema = &spec["components"]["schemas"]["ApiTokenView"];
         let properties = &schema["properties"];
         let required = schema["required"]

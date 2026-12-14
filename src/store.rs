@@ -147,18 +147,6 @@ pub trait UserRepo: Send + Sync {
     async fn local_user_email(&self, username: &str) -> ApiResult<Option<String>>;
     /// Создать локального пользователя. Конфликт по username → ошибка.
     async fn create_local_user(&self, u: LocalUserNew) -> ApiResult<LocalUser>;
-    /// Завести/обновить пользователя ЕЛК (OIDC) при входе. Новый — роль `reader`,
-    /// без пароля, source=`oidc`; существующему обновляем имя/почту, РОЛЬ НЕ трогаем
-    /// (её задаёт админ). Возвращает актуальную запись (с ролью).
-    /// Второй элемент — ПРЕЖНИЙ логин, если запись подхвачена по почте и логин
-    /// сменился: вызывающий обязан прогнать перенос владения (`Authorship`),
-    /// иначе накопленные уведомления останутся на старом имени.
-    async fn upsert_oidc_user(
-        &self,
-        username: &str,
-        name: &str,
-        email: Option<&str>,
-    ) -> ApiResult<(LocalUser, Option<String>)>;
     /// Обновить имя/роль/активность. Возвращает обновлённого (или None).
     async fn update_local_user(
         &self,
@@ -169,8 +157,6 @@ pub trait UserRepo: Send + Sync {
         role: String,
         active: bool,
     ) -> ApiResult<Option<LocalUser>>;
-    /// Сменить пароль (по хэшу). true — если пользователь найден.
-    async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool>;
     /// Установить/снять аватар (ключ/URL картинки). true — если пользователь найден.
     async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool>;
 
@@ -194,8 +180,6 @@ pub trait LoginEventRepo: Send + Sync {
     /// Неудачные попытки сюда не входят — это «когда человек вошёл», а не
     /// «когда пытался»; попытки видно в журнале входов.
     async fn last_successful_logins(&self) -> ApiResult<HashMap<String, LoginEvent>>;
-    /// Число неудачных попыток входа за последние `minutes` минут (для антиперебора).
-    async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64>;
 }
 
 /// Суб-порт: двухфакторная аутентификация (TOTP + резервные коды).

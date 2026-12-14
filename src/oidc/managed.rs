@@ -110,8 +110,10 @@ pub(super) fn secure(platform: &AppState) -> bool {
     platform.require::<Sessions>().secure()
 }
 
-pub(super) async fn login(State(platform): State<AppState>, jar: CookieJar) -> Response {
-    super::start_login(jar, secure(&platform))
+#[utoipa::path(get, path = "/api/v1/auth/oidc/login", tag = "auth",
+    responses((status = 303, description = "Редирект на провайдер OIDC или страницу входа")))]
+pub(crate) async fn login(State(platform): State<AppState>, jar: CookieJar) -> Response {
+    super::start_login(&platform, jar, secure(&platform))
 }
 
 #[utoipa::path(post,path="/api/v1/auth/oidc/logout",tag="auth",
@@ -122,31 +124,27 @@ pub(crate) async fn logout(
     ext: Option<Extension<Current>>,
     jar: CookieJar,
 ) -> ApiResult<Response> {
-    let secure = secure(&cx.platform);
+    let platform = cx.platform.clone();
+    let secure = secure(&platform);
     let jar = sessions::logout(State(cx), ext, jar).await?;
-    Ok(super::end_session(jar, secure))
+    Ok(super::end_session(&platform, jar, secure))
 }
 
 pub(crate) fn configure(state: &AppState, settings: &svod_kernel::domain::settings::Settings) {
-    let secret = state
-        .require::<dyn svod_kernel::session::Session>()
-        .signing_secret()
-        .to_owned();
-    let auto = !svod_kernel::config::flag("DISABLE_OIDC_AUTO_REDIRECT");
-    tokio::spawn(super::init_runtime(
-        crate::oidc_config(settings),
-        secret,
-        auto,
-        true,
-    ));
+    let client = state.require::<super::Client>();
+    let cfg = crate::oidc_config(settings);
+    tokio::spawn(async move {
+        if let Err(error) = client.configure(cfg).await {
+            tracing::warn!(%error, "Cannot configure OIDC");
+        }
+    });
 }
 
-pub(crate) struct Resolver(pub Arc<Sessions>);
-
+pub(crate) struct Resolver(pub Arc<Sessions>, pub Arc<super::Client>);
 #[async_trait::async_trait]
 impl OidcTokenResolver for Resolver {
     async fn resolve(&self, bearer: &str, model: Option<Arc<RoleModel>>) -> Option<AuthUser> {
-        let rt = super::rt()?;
+        let rt = self.1.runtime()?;
         let audience = super::bearer_audience();
         if audience.is_empty() || bearer.split('.').count() != 3 {
             return None;

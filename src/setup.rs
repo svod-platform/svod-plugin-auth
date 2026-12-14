@@ -163,7 +163,7 @@ pub async fn status(
         esb: f.esb,
         local_login_disabled: !f.local_login,
         link_check: svod_kernel::linkcheck::enabled(&cx.platform),
-        oidc_auto_redirect: crate::oidc::auto_redirect_enabled(),
+        oidc_auto_redirect: crate::oidc::auto_redirect_enabled(&cx.platform),
         registry_empty,
         production_ready: production_ready(&f),
         gate_enabled: f.prod_mode,

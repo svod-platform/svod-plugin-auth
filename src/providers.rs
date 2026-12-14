@@ -3,7 +3,7 @@ use crate::{
     PasswordPolicy, api_token, attempts::Attempts, handlers, oauth, oidc, openapi, sessions, store,
     user_admin,
 };
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use axum::{
     Json, Router,
     extract::State,
@@ -19,8 +19,6 @@ use svod_kernel::{
 };
 use utoipa::{OpenApi, openapi::OpenApi as Document};
 
-pub(crate) struct Core;
-svod_kernel::port!(Core, "ModularAuth");
 pub(crate) struct PasswordLogin {
     pub dummy_hash: String,
 }
@@ -61,25 +59,19 @@ fn method(
         version: env!("CARGO_PKG_VERSION"),
         kernel: "0.4",
         default_enabled: true,
-        requires: &[Core::NAME, sessions::Sessions::NAME],
+        requires: &[sessions::Sessions::NAME],
         features: &[],
     }
 }
 
-fn require_core(platform: &Platform) -> anyhow::Result<()> {
-    ensure!(
-        platform.get::<Core>().is_some(),
-        "Register AuthPlugin::core() before individual authentication methods; bundled profiles already include their methods"
-    );
-    Ok(())
-}
-
+#[utoipa::path(get, path = "/api/v1/auth/providers", tag = "auth",
+    responses((status = 200, body = oidc::AuthProviders)))]
 pub(crate) async fn available(State(state): State<AppState>) -> Json<oidc::AuthProviders> {
-    let oidc = state.get::<OidcPlugin>().is_some() && oidc::enabled();
+    let oidc = oidc::enabled(&state);
     Json(oidc::AuthProviders {
         oidc,
         local_login: state.get::<PasswordLogin>().is_some() && handlers::local_login_enabled(),
-        oidc_auto_redirect: oidc && oidc::auto_redirect_enabled(),
+        oidc_auto_redirect: oidc && oidc::auto_redirect_enabled(&state),
     })
 }
 
@@ -99,17 +91,12 @@ pub(crate) async fn install_password(platform: &mut Platform) -> anyhow::Result<
     Ok(())
 }
 
-pub(crate) fn password_routes(managed: bool) -> Router<AppState> {
-    let login = if managed {
-        sessions::password_routes()
-    } else {
-        Router::new().route("/auth/login", post(handlers::login))
-    };
-    login
+fn password_routes() -> Router<AppState> {
+    sessions::password_routes()
         .route("/auth/forgot-password", post(handlers::forgot_password))
         .route(
             "/auth/register/{token}",
-            get(handlers::register_info).post(handlers::register_with_meta),
+            get(handlers::register_info).post(handlers::register),
         )
         .route("/admin/users", post(user_admin::create_user))
         .route("/admin/users/{id}/password", post(user_admin::set_password))
@@ -134,27 +121,18 @@ impl Plugin for PasswordPlugin {
         )
     }
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
-        require_core(platform)?;
         install_password(platform).await
     }
     fn routes(&self) -> Router<AppState> {
-        password_routes(true)
+        password_routes()
     }
     fn openapi(&self) -> Option<Document> {
-        Some(openapi::password(true))
+        Some(openapi::PasswordApi::openapi())
     }
 }
 
-pub(crate) fn totp_routes(managed: bool) -> Router<AppState> {
-    let login = if managed {
-        sessions::totp_routes()
-    } else {
-        Router::new()
-            .route("/auth/login/totp", post(handlers::login_totp))
-            .route("/auth/totp/enable", post(handlers::totp_enable))
-            .route("/auth/totp/disable", post(handlers::totp_disable))
-    };
-    login
+fn totp_routes() -> Router<AppState> {
+    sessions::totp_routes()
         .route("/auth/totp/status", get(handlers::totp_status))
         .route("/auth/totp/setup", post(handlers::totp_setup))
         .route(
@@ -174,12 +152,11 @@ impl Plugin for TotpPlugin {
         )
     }
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
-        require_core(platform)?;
         platform.provide(Arc::new(Self));
         Ok(())
     }
     fn routes(&self) -> Router<AppState> {
-        totp_routes(true)
+        totp_routes()
     }
     fn openapi(&self) -> Option<Document> {
         Some(openapi::TotpApi::openapi())
@@ -193,15 +170,24 @@ impl Plugin for OidcPlugin {
             "auth-oidc",
             "OpenID Connect",
             &[AUTH],
-            &[Self::NAME, <dyn OidcTokenResolver>::NAME],
+            &[
+                Self::NAME,
+                oidc::Client::NAME,
+                <dyn OidcTokenResolver>::NAME,
+            ],
         )
     }
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
-        require_core(platform)?;
         let sessions = platform
             .get::<sessions::Sessions>()
             .context("OIDC requires managed sessions")?;
-        platform.provide::<dyn OidcTokenResolver>(Arc::new(oidc::managed::Resolver(sessions)));
+        let secret = platform.require::<dyn svod_kernel::session::Session>();
+        let client = Arc::new(oidc::Client::new(secret.signing_secret().to_owned()));
+        platform.provide::<dyn OidcTokenResolver>(Arc::new(oidc::managed::Resolver(
+            sessions,
+            client.clone(),
+        )));
+        platform.provide(client);
         platform.provide(Arc::new(Self));
         Ok(())
     }
@@ -209,32 +195,14 @@ impl Plugin for OidcPlugin {
         oidc::managed::configure(state, settings);
     }
     fn routes(&self) -> Router<AppState> {
-        oidc::routes(true)
+        oidc::routes()
     }
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
         oidc::managed::MIGRATIONS
     }
     fn openapi(&self) -> Option<Document> {
-        Some(openapi::oidc(true))
+        Some(openapi::OidcApi::openapi())
     }
-}
-
-pub(crate) fn install_tokens(platform: &mut Platform, managed: bool) -> anyhow::Result<()> {
-    let resolver = api_token::TokenResolver {
-        repo: platform
-            .get::<dyn store::ApiTokenRepo>()
-            .context("Missing API token repository")?,
-        users: platform
-            .get::<dyn store::UserRepo>()
-            .context("Missing user repository")?,
-    };
-    let resolver: Arc<dyn ApiTokenResolver> = if managed {
-        Arc::new(api_token::ManagedResolver(resolver))
-    } else {
-        Arc::new(resolver)
-    };
-    platform.provide::<dyn ApiTokenResolver>(resolver);
-    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -248,8 +216,11 @@ impl Plugin for ApiTokenPlugin {
         )
     }
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
-        require_core(platform)?;
-        install_tokens(platform, true)
+        platform.provide::<dyn ApiTokenResolver>(Arc::new(api_token::TokenResolver {
+            repo: platform.require::<dyn store::ApiTokenRepo>(),
+            users: platform.require::<dyn store::UserRepo>(),
+        }));
+        Ok(())
     }
     fn routes(&self) -> Router<AppState> {
         Router::new()

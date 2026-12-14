@@ -351,36 +351,6 @@ impl From<LoginEventRow> for LoginEvent {
 /// Учётные данные в Postgres.
 pub struct PgAuth {
     pool: PgPool,
-    /// Роль нового пользователя из ЕЛК — из модели ролей приложения.
-    default_role: String,
-}
-
-/// Перенести строки СВОИХ таблиц, завязанных на логин, при его смене.
-///
-/// Логин — не стабильный ключ: он меняется при переименовании в админке и при
-/// примирении по почте на первом входе через ЕЛК. Без переноса человек теряет
-/// привязанный второй фактор, коды восстановления и историю входов.
-async fn move_auth_rows_by_username(
-    conn: &mut diesel_async::AsyncPgConnection,
-    from: &str,
-    to: &str,
-) -> ApiResult<()> {
-    diesel::update(user_totp::table.filter(user_totp::username.eq(from)))
-        .set(user_totp::username.eq(to.to_string()))
-        .execute(&mut *conn)
-        .await
-        .map_err(internal)?;
-    diesel::update(totp_recovery_codes::table.filter(totp_recovery_codes::username.eq(from)))
-        .set(totp_recovery_codes::username.eq(to.to_string()))
-        .execute(&mut *conn)
-        .await
-        .map_err(internal)?;
-    diesel::update(user_login_events::table.filter(user_login_events::username.eq(from)))
-        .set(user_login_events::username.eq(to.to_string()))
-        .execute(&mut *conn)
-        .await
-        .map_err(internal)?;
-    Ok(())
 }
 
 #[async_trait]
@@ -398,7 +368,6 @@ impl UserRepo for PgAuth {
 
     async fn find_local_user_by_uid(&self, uid: &str) -> ApiResult<Option<LocalUser>> {
         let Ok(id) = uuid::Uuid::parse_str(uid) else {
-            // Встроенные аккаунты живут не в таблице, их uid — это логин.
             return Ok(None);
         };
         let mut conn = self.pool.get().await.map_err(internal)?;
@@ -494,108 +463,6 @@ impl UserRepo for PgAuth {
         Ok(LocalUser::from(created))
     }
 
-    async fn upsert_oidc_user(
-        &self,
-        username: &str,
-        name: &str,
-        email: Option<&str>,
-    ) -> ApiResult<(LocalUser, Option<String>)> {
-        let mut conn = self.pool.get().await.map_err(internal)?;
-        // Прежний логин, если запись подхватим по почте: по нему завязаны свои
-        // таблицы (2FA, коды восстановления, журнал входов) и уведомления.
-        let mut renamed_from: Option<String> = None;
-        // Есть ли уже запись (любого источника) с таким логином?
-        let existing: Option<LocalUserRow> = local_users::table
-            .filter(local_users::username.eq(username))
-            .select(LocalUserRow::as_select())
-            .first(&mut *conn)
-            .await
-            .optional()
-            .map_err(internal)?;
-        // Примирение по email: логин не совпал, но есть перенесённая запись с той же
-        // почтой (после legacy-апгрейда username — временный). Подхватываем её:
-        // присваиваем настоящий `preferred_username`, id/роль/source сохраняем —
-        // поэтому uid остаётся прежним и задачи пользователя резолвятся.
-        let by_email: Option<LocalUserRow> = if existing.is_none() {
-            match email.map(str::trim).filter(|e| !e.is_empty()) {
-                Some(e) => local_users::table
-                    .filter(local_users::email.eq(e))
-                    .select(LocalUserRow::as_select())
-                    .first(&mut *conn)
-                    .await
-                    .optional()
-                    .map_err(internal)?,
-                None => None,
-            }
-        } else {
-            None
-        };
-        let row: LocalUserRow = if existing.is_some() {
-            // Обновляем имя/почту, роль и source не трогаем (роль задаёт админ).
-            diesel::update(local_users::table.filter(local_users::username.eq(username)))
-                .set((
-                    local_users::name.eq(name.to_string()),
-                    local_users::email.eq(email.map(str::to_string)),
-                ))
-                .returning(LocalUserRow::as_select())
-                .get_result(&mut *conn)
-                .await
-                .map_err(internal)?
-        } else if let Some(migrated) = by_email {
-            if migrated.username != username {
-                renamed_from = Some(migrated.username.clone());
-            }
-            diesel::update(local_users::table.find(migrated.id))
-                .set((
-                    local_users::username.eq(username.to_string()),
-                    local_users::name.eq(name.to_string()),
-                    local_users::email.eq(email.map(str::to_string)),
-                ))
-                .returning(LocalUserRow::as_select())
-                .get_result(&mut *conn)
-                .await
-                .map_err(internal)?
-        } else {
-            // Новый пользователь из ЕЛК: если админ заранее задал предназначенную
-            // роль для этого логина (ещё не применённую) — берём её и одноразово
-            // гасим правило; иначе роль по умолчанию «Читатель».
-            let granted: Option<String> = diesel::update(
-                oidc_role_grants::table
-                    .filter(oidc_role_grants::username.eq(username))
-                    .filter(oidc_role_grants::applied_at.is_null()),
-            )
-            .set(oidc_role_grants::applied_at.eq(diesel::dsl::now))
-            .returning(oidc_role_grants::role)
-            .get_result(&mut *conn)
-            .await
-            .optional()
-            .map_err(internal)?;
-            let role = granted.unwrap_or_else(|| self.default_role.clone());
-            let ins = LocalUserInsert {
-                id: Uuid::new_v4(),
-                username: username.to_string(),
-                name: name.to_string(),
-                email: email.map(str::to_string),
-                role,
-                password_hash: None,
-                created_by: "oidc".into(),
-                source: "oidc".into(),
-            };
-            diesel::insert_into(local_users::table)
-                .values(&ins)
-                .returning(LocalUserRow::as_select())
-                .get_result(&mut *conn)
-                .await
-                .map_err(internal)?
-        };
-        // Свои таблицы, завязанные на логин, переносим здесь же: снаружи про них
-        // никто не знает, а без переноса человек теряет 2FA и историю входов.
-        if let Some(prev) = renamed_from.as_deref() {
-            move_auth_rows_by_username(&mut conn, prev, username).await?;
-        }
-        Ok((LocalUser::from(row), renamed_from))
-    }
-
     async fn update_local_user(
         &self,
         id: Uuid,
@@ -620,16 +487,6 @@ impl UserRepo for PgAuth {
             .optional()
             .map_err(internal)?;
         Ok(row.map(LocalUser::from))
-    }
-
-    async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool> {
-        let mut conn = self.pool.get().await.map_err(internal)?;
-        let n = diesel::update(local_users::table.find(id))
-            .set(local_users::password_hash.eq(password_hash))
-            .execute(&mut *conn)
-            .await
-            .map_err(internal)?;
-        Ok(n > 0)
     }
 
     async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool> {
@@ -709,20 +566,6 @@ impl LoginEventRepo for PgAuth {
             .map(LoginEvent::from)
             .map(|e| (e.username.clone(), e))
             .collect())
-    }
-
-    async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
-        let mut conn = self.pool.get().await.map_err(internal)?;
-        let since = Timestamp::now() - SignedDuration::from_mins(minutes);
-        let n: i64 = user_login_events::table
-            .filter(user_login_events::username.eq(username))
-            .filter(user_login_events::success.eq(false))
-            .filter(user_login_events::occurred_at.gt(since))
-            .count()
-            .get_result(&mut *conn)
-            .await
-            .map_err(internal)?;
-        Ok(n)
     }
 }
 
@@ -1108,8 +951,6 @@ impl ApiTokenRepo for PgAuth {
 /// Учётные данные в памяти (демо и тесты).
 #[derive(Default)]
 pub struct MemAuth {
-    /// Роль нового пользователя из ЕЛК — из модели ролей приложения.
-    default_role: String,
     /// Локальные пользователи: (запись, хэш пароля).
     local_users: RwLock<Vec<(LocalUser, String)>>,
     reg_tokens: RwLock<Vec<RegistrationToken>>,
@@ -1213,62 +1054,6 @@ impl UserRepo for MemAuth {
         Ok(rec)
     }
 
-    async fn upsert_oidc_user(
-        &self,
-        username: &str,
-        name: &str,
-        email: Option<&str>,
-    ) -> ApiResult<(LocalUser, Option<String>)> {
-        let mut g = self.local_users.write().map_err(internal)?;
-        if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.username == username) {
-            u.name = name.to_string();
-            u.email = email.map(str::to_string);
-            return Ok((u.clone(), None));
-        }
-        // Примирение по email: логин не совпал — подхватываем перенесённую запись с
-        // той же почтой, присваивая настоящий `preferred_username` (id/роль сохраняем).
-        if let Some(e) = email.map(str::trim).filter(|e| !e.is_empty())
-            && let Some((u, _)) = g.iter_mut().find(|(u, _)| u.email.as_deref() == Some(e))
-        {
-            let prev = u.username.clone();
-            u.username = username.to_string();
-            u.name = name.to_string();
-            let renamed = (prev != username).then_some(prev);
-            return Ok((u.clone(), renamed));
-        }
-        // Новый пользователь из ЕЛК: применяем предназначенную роль (если задана
-        // и ещё не применена) и одноразово её гасим; иначе роль по умолчанию.
-        let role = {
-            let now = Timestamp::now();
-            let mut grants = self.oidc_grants.write().map_err(internal)?;
-            match grants
-                .iter_mut()
-                .find(|gr| gr.username == username && gr.applied_at.is_none())
-            {
-                Some(gr) => {
-                    gr.applied_at = Some(now);
-                    gr.role.clone()
-                }
-                None => self.default_role.clone(),
-            }
-        };
-        let rec = LocalUser {
-            id: Uuid::new_v4(),
-            username: username.to_string(),
-            name: name.to_string(),
-            email: email.map(str::to_string),
-            role,
-            active: true,
-            created_at: Timestamp::now(),
-            created_by: "oidc".into(),
-            source: "oidc".into(),
-            avatar_url: None,
-            timezone: None,
-        };
-        g.push((rec.clone(), String::new()));
-        Ok((rec, None))
-    }
-
     async fn update_local_user(
         &self,
         id: Uuid,
@@ -1288,15 +1073,6 @@ impl UserRepo for MemAuth {
             return Ok(Some(u.clone()));
         }
         Ok(None)
-    }
-
-    async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool> {
-        let mut g = self.local_users.write().map_err(internal)?;
-        if let Some((_, hash)) = g.iter_mut().find(|(u, _)| u.id == id) {
-            *hash = password_hash;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool> {
@@ -1377,18 +1153,6 @@ impl LoginEventRepo for MemAuth {
                 .or_insert_with(|| e.clone());
         }
         Ok(out)
-    }
-
-    async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
-        let since = Timestamp::now() - SignedDuration::from_mins(minutes);
-        let n = self
-            .login_events
-            .read()
-            .map_err(internal)?
-            .iter()
-            .filter(|e| e.username == username && !e.success && e.occurred_at > since)
-            .count();
-        Ok(n as i64)
     }
 }
 
@@ -1678,8 +1442,7 @@ impl ApiTokenRepo for MemAuth {
 /// Демо-набор локальных пользователей для наполнения админ-панели «Пользователи»
 /// в демо-режиме (без него список пуст). Разные роли и оба источника (local/ЕЛК),
 /// один заблокированный — чтобы фильтры списка были осмысленны. Пароль пустой:
-/// вход этих учёток не предусмотрен (демо-вход идёт через встроенные аккаунты в
-/// `api::auth`), а `find_local_user_auth` пропускает записи с пустым хэшем.
+/// `find_local_user_auth` пропускает записи с пустым хэшем.
 ///
 /// `rustfmt::skip`: строки с кириллицей разные версии rustfmt считают по-разному
 /// (ширина юникода) и переносят в противоположные стороны — фиксируем вручную.
@@ -1729,13 +1492,48 @@ pub(crate) fn default_role(platform: &svod_kernel::platform::Platform) -> String
         .unwrap_or_else(|| "reader".into())
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn imported_token_cannot_authenticate_an_active_owner() -> anyhow::Result<()> {
+    use crate::api_token::{SCOPE_FULL, TokenResolver, hash_token};
+    use svod_kernel::session::ApiTokenResolver;
+
+    let repo = Arc::new(MemAuth::default());
+    let owner = repo
+        .create_local_user(LocalUserNew {
+            username: "operator".into(),
+            name: "Operator".into(),
+            email: None,
+            role: "member".into(),
+            password_hash: String::new(),
+            created_by: "test".into(),
+        })
+        .await?;
+    repo.create_api_token(ApiTokenNew {
+        user_id: owner.id.to_string(),
+        username: owner.username,
+        owner_name: owner.name,
+        name: "imported".into(),
+        role: owner.role,
+        token_hash: hash_token("mytask_imported"),
+        expires_at: None,
+        scope: SCOPE_FULL.into(),
+    })
+    .await?;
+    let resolver = TokenResolver {
+        repo: repo.clone(),
+        users: repo.clone(),
+    };
+    assert!(resolver.resolve("mytask_imported", None).await.is_some());
+    repo.api_tokens.write().map_err(internal)?[0].legacy = true;
+    assert!(resolver.resolve("mytask_imported", None).await.is_none());
+    Ok(())
+}
+
 pub fn provide(storage: &Storage, platform: &mut svod_kernel::platform::Platform) {
     match storage {
         Storage::Postgres(pool) => {
-            let s = Arc::new(PgAuth {
-                pool: pool.clone(),
-                default_role: default_role(platform),
-            });
+            let s = Arc::new(PgAuth { pool: pool.clone() });
             platform.provide::<dyn UserRepo>(s.clone());
             platform.provide::<dyn LoginEventRepo>(s.clone());
             platform.provide::<dyn TotpRepo>(s.clone());
@@ -1745,7 +1543,6 @@ pub fn provide(storage: &Storage, platform: &mut svod_kernel::platform::Platform
         }
         Storage::Memory { seed_demo } => {
             let s = Arc::new(MemAuth {
-                default_role: default_role(platform),
                 local_users: RwLock::new(if *seed_demo {
                     demo_local_users()
                 } else {

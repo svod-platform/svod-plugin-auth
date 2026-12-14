@@ -20,23 +20,21 @@ struct AccountsDirectory {
 #[async_trait::async_trait]
 impl Directory for AccountsDirectory {
     async fn entries(&self) -> Vec<DirectoryEntry> {
-        let mut out = crate::directory_entries();
-        if let Ok(local) = self.users.list_local_users().await {
-            out.extend(
-                local
-                    .into_iter()
-                    .filter(|u| u.active)
-                    .map(|u| DirectoryEntry {
-                        uid: u.id.to_string(),
-                        username: u.username,
-                        name: u.name,
-                        email: u.email,
-                        role: u.role,
-                        avatar_url: u.avatar_url,
-                        timezone: u.timezone,
-                    }),
-            );
-        }
-        out
+        self.users
+            .list_local_users()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| u.active)
+            .map(|u| DirectoryEntry {
+                uid: u.id.to_string(),
+                username: u.username,
+                name: u.name,
+                email: u.email,
+                role: u.role,
+                avatar_url: u.avatar_url,
+                timezone: u.timezone,
+            })
+            .collect()
     }
 }

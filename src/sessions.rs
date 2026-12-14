@@ -1,6 +1,6 @@
 //! Серверные сессии СВОД. Браузер получает случайный ключ, база хранит только его HMAC.
 mod api;
-mod login;
+pub(crate) mod login;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -8,6 +8,26 @@ mod transport;
 use crate::geoip::{ClientIp, GeoIp, SessionLocation};
 use anyhow::{Context, ensure};
 pub(crate) use api::{ManagedApi, logout, routes};
+
+pub(crate) struct SessionSecret(String);
+
+impl SessionSecret {
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        let secret =
+            svod_kernel::config::secret_var("AUTH_SECRET").context("AUTH_SECRET must be set")?;
+        ensure!(
+            secret.trim().len() >= 32,
+            "AUTH_SECRET must contain at least 32 bytes"
+        );
+        Ok(Self(secret))
+    }
+}
+
+impl Session for SessionSecret {
+    fn signing_secret(&self) -> &str {
+        &self.0
+    }
+}
 use axum::http::HeaderMap;
 use axum_extra::extract::cookie::CookieJar;
 use diesel::{
@@ -16,7 +36,7 @@ use diesel::{
 };
 use diesel_async::{AsyncConnection, RunQueryDsl};
 pub(crate) use login::{password_routes, totp_routes};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use svod_kernel::{
     error::{ApiResult, AppError},
     platform::Platform,
@@ -75,7 +95,7 @@ FOR EACH ROW EXECUTE FUNCTION svod_auth_factor_changed();";
 pub struct Sessions {
     pub(crate) pool: PgPool,
     policy: Policy,
-    geo: Arc<GeoIp>,
+    geo: OnceLock<Arc<GeoIp>>,
 }
 svod_kernel::port!(Sessions, "AuthSessions");
 
@@ -97,7 +117,7 @@ pub(crate) fn install(platform: &mut Platform, storage: &Storage) -> anyhow::Res
     let sessions = Arc::new(Sessions {
         policy,
         pool: pool.clone(),
-        geo: platform.require(),
+        geo: OnceLock::new(),
     });
     platform.provide::<dyn SessionLayer>(sessions.clone());
     platform.provide(sessions);
@@ -139,6 +159,12 @@ fn agent(headers: &HeaderMap) -> Option<&str> {
 }
 
 impl Sessions {
+    pub(crate) fn attach_geoip(&self, geo: Arc<GeoIp>) -> anyhow::Result<()> {
+        self.geo
+            .set(geo)
+            .map_err(|_| anyhow::anyhow!("GeoIP already registered"))
+    }
+
     pub(crate) fn secure(&self) -> bool {
         self.policy.secure
     }
@@ -198,7 +224,7 @@ impl Sessions {
         let ip = client.0.map(|ip| ip.to_string());
         let location = client
             .0
-            .and_then(|ip| self.geo.lookup(ip))
+            .and_then(|ip| self.geo.get()?.lookup(ip))
             .map(serde_json::to_value)
             .transpose()
             .map_err(internal)?;

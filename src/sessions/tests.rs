@@ -1,10 +1,12 @@
 use super::*;
-use crate::{ApiTokenPlugin, AuthPlugin, OAuthPlugin, OidcPlugin, PasswordPlugin, TotpPlugin};
+use crate::{
+    ApiTokenPlugin, AuthPlugin, GeoIpPlugin, OAuthPlugin, OidcPlugin, PasswordPlugin, TotpPlugin,
+};
 use diesel_async::{SimpleAsyncConnection, pooled_connection::AsyncDieselConnectionManager};
 use svod_kernel::plugin::{Plugin, PluginRegistry};
 
 #[test]
-fn modular_password_and_totp_preserve_managed_contract() -> anyhow::Result<()> {
+fn password_and_totp_extend_only_their_own_routes() {
     let mut registry = PluginRegistry::new([]);
     registry.register(Box::new(AuthPlugin::core()));
     let core = registry.enabled_openapi();
@@ -20,14 +22,28 @@ fn modular_password_and_totp_preserve_managed_contract() -> anyhow::Result<()> {
     let spec = registry.enabled_openapi();
     let users = &spec.paths.paths["/api/v1/admin/users"];
     assert!(users.get.is_some() && users.post.is_some());
-    let mut bundled = PluginRegistry::new([]);
-    bundled.register(Box::new(AuthPlugin::managed()));
-    let expected = serde_json::to_value(bundled.enabled_openapi())?;
-    let actual = serde_json::to_value(spec)?;
-    assert_eq!(actual["paths"], expected["paths"]);
-    assert_eq!(actual["components"], expected["components"]);
-    assert_eq!(registry.migrations(), bundled.migrations());
-    Ok(())
+    assert!(spec.paths.paths["/api/v1/auth/login"].post.is_some());
+    assert!(spec.paths.paths["/api/v1/auth/login/totp"].post.is_some());
+    assert!(
+        spec.paths.paths["/api/v1/auth/password/change"]
+            .post
+            .is_some()
+    );
+}
+
+#[test]
+fn geoip_is_optional_and_requires_auth_core() {
+    let core = AuthPlugin::core().manifest();
+    assert!(core.provides.contains(&"AuthTrustedProxies"));
+    assert!(!core.provides.contains(&"GeoIp"));
+    let mut modular = PluginRegistry::new([]);
+    modular
+        .register(Box::new(AuthPlugin::core()))
+        .register(Box::new(GeoIpPlugin));
+    assert!(modular.check_manifests().is_empty());
+    let mut without_auth = PluginRegistry::new([]);
+    without_auth.register(Box::new(GeoIpPlugin));
+    assert!(!without_auth.check_manifests().is_empty());
 }
 
 #[test]
@@ -78,49 +94,27 @@ fn second_factor_and_oauth_require_their_issuing_modules() {
 }
 
 #[test]
-fn products_choose_the_session_contract() -> anyhow::Result<()> {
-    let classic = AuthPlugin
-        .openapi()
-        .ok_or_else(|| anyhow::anyhow!("missing auth"))?;
-    let local = AuthPlugin::local()
-        .openapi()
-        .ok_or_else(|| anyhow::anyhow!("missing local auth"))?;
-    let managed = AuthPlugin::managed()
-        .openapi()
-        .ok_or_else(|| anyhow::anyhow!("missing managed auth"))?;
-    assert!(
-        classic.paths.paths["/api/v1/auth/oidc/logout"]
-            .get
-            .is_some()
-    );
-    assert!(
-        classic.paths.paths["/api/v1/auth/oidc/logout"]
-            .post
-            .is_none()
-    );
-    for doc in [&classic, &local, &managed] {
-        assert!(doc.paths.paths["/api/v1/auth/login"].post.is_some());
-        assert!(doc.paths.paths["/api/v1/auth/login/totp"].post.is_some());
-        let users = &doc.paths.paths["/api/v1/admin/users"];
-        assert!(users.get.is_some() && users.post.is_some());
-    }
-    for path in ["/api/v1/auth/oidc/callback", "/api/v1/tokens"] {
-        assert!(classic.paths.paths.contains_key(path));
-        assert!(!local.paths.paths.contains_key(path));
-        assert!(!managed.paths.paths.contains_key(path));
-    }
-    for path in ["/api/v1/me/sessions", "/api/v1/auth/password/change"] {
-        assert!(!classic.paths.paths.contains_key(path));
-        assert!(!local.paths.paths.contains_key(path));
-        assert!(managed.paths.paths.contains_key(path));
-    }
-    assert!(
-        AuthPlugin::managed()
-            .migrations()
-            .starts_with(AuthPlugin.migrations())
-    );
-    assert_eq!(AuthPlugin.migrations(), AuthPlugin::local().migrations());
+fn oidc_logout_is_explicit_and_post_only() -> anyhow::Result<()> {
+    let mut registry = PluginRegistry::new([]);
+    registry.register(Box::new(AuthPlugin::core()));
+    let core = registry.enabled_openapi();
+    assert!(core.paths.paths["/api/v1/auth/logout"].post.is_some());
+    assert!(!core.paths.paths.contains_key("/api/v1/auth/oidc/logout"));
+    registry.register(Box::new(OidcPlugin));
+    let doc = registry.enabled_openapi();
+    let logout = doc
+        .paths
+        .paths
+        .get("/api/v1/auth/oidc/logout")
+        .ok_or_else(|| anyhow::anyhow!("missing OIDC logout"))?;
+    assert!(logout.get.is_none() && logout.post.is_some());
     Ok(())
+}
+
+#[derive(QueryableByName)]
+struct RenamedUser {
+    #[diesel(sql_type = SqlUuid)]
+    id: Uuid,
 }
 
 #[test]
@@ -134,12 +128,12 @@ fn security_changes_invalidate_an_inflight_login_and_live_sessions() -> anyhow::
         let schema = format!("sessions_test_{}", Uuid::new_v4().simple());
         db.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path TO {schema}")).await?;
         let result = async {
-        for migration in AuthPlugin::managed().migrations() { db.batch_execute(migration.sql).await?; }
+        for migration in AuthPlugin::core().migrations() { db.batch_execute(migration.sql).await?; }
         sql_query("INSERT INTO local_users (id,username,name,role,created_by) VALUES ($1,'operator','Operator','member','test')")
             .bind::<SqlUuid,_>(user).execute(&mut *db).await?;
         drop(db);
         let sessions = Sessions { pool: pool.clone(), policy: Policy::from_env(&Uuid::new_v4().simple().to_string(),false)?,
-            geo: Arc::new(GeoIp::from_env()?) };
+            geo: OnceLock::new() };
         let client = ClientIp(Some("192.0.2.1".parse()?));
         let mut headers = HeaderMap::new();
         headers.insert("user-agent", "Browser".parse()?);
@@ -152,6 +146,16 @@ fn security_changes_invalidate_an_inflight_login_and_live_sessions() -> anyhow::
         sessions.pool.get().await?.batch_execute("UPDATE local_users SET active=false; UPDATE local_users SET active=true").await?;
         assert!(sessions.lookup(current,client,&headers,true).await?.is_none());
         assert!(matches!(sessions.establish(CookieJar::new(), &headers, client, user, "local", 0).await, Err(AppError::Unauthorized)));
+        let mut db = pool.get().await?;
+        db.batch_execute("INSERT INTO user_totp (username,secret,enabled) VALUES ('operator','test',true);
+            INSERT INTO totp_recovery_codes (id,username,code_hash) VALUES (gen_random_uuid(),'operator','test');
+            INSERT INTO user_login_events (id,username,method,success) VALUES (gen_random_uuid(),'operator','local',true);
+            UPDATE local_users SET username='renamed' WHERE username='operator';").await?;
+        let owner = sql_query("SELECT u.id FROM local_users u
+            JOIN user_totp t USING (username) JOIN totp_recovery_codes c USING (username)
+            JOIN user_login_events e USING (username) WHERE u.username='renamed' AND t.enabled")
+            .get_result::<RenamedUser>(&mut *db).await?;
+        assert_eq!(owner.id, user);
         Ok(())
         }.await;
         pool.get().await?.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).await?;

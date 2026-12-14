@@ -1,4 +1,7 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -7,7 +10,11 @@ use axum::{
 };
 use maxminddb::{Reader, geoip2};
 use serde::{Deserialize, Serialize};
-use svod_kernel::AppState;
+use svod_kernel::{
+    AppState,
+    platform::{Platform, Port},
+    plugin::{Plugin, PluginDep, PluginManifest},
+};
 use utoipa::ToSchema;
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -21,12 +28,60 @@ pub struct SessionLocation {
 
 pub struct GeoIp {
     database: Option<Reader<Vec<u8>>>,
-    trusted: Vec<IpAddr>,
 }
 
 svod_kernel::port!(GeoIp, "GeoIp");
 
-impl GeoIp {
+pub struct GeoIpPlugin;
+
+#[async_trait::async_trait]
+impl Plugin for GeoIpPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "auth-geoip",
+            name: "Локальная геолокация сессий",
+            version: env!("CARGO_PKG_VERSION"),
+            kernel: "0.4",
+            deps: &[PluginDep {
+                id: "auth",
+                version: "0.5",
+            }],
+            default_enabled: true,
+            requires: &[crate::sessions::Sessions::NAME],
+            provides: &[GeoIp::NAME],
+            features: &["geoip"],
+        }
+    }
+
+    async fn provide_ports(&self, platform: &mut Platform) -> Result<()> {
+        install(platform).await
+    }
+
+    fn routes(&self) -> axum::Router<AppState> {
+        axum::Router::new()
+    }
+}
+
+async fn install(platform: &mut Platform) -> Result<()> {
+    let database = match std::env::var_os("SVOD_GEOIP_DATABASE_PATH") {
+        Some(path) => Some(tokio::task::spawn_blocking(move || GeoIp::open(path)).await??),
+        None => None,
+    };
+    let geo = Arc::new(GeoIp { database });
+    platform
+        .require::<crate::sessions::Sessions>()
+        .attach_geoip(geo.clone())?;
+    platform.provide(geo);
+    Ok(())
+}
+
+// IP нужен лимитам и привязке сессий даже без базы геолокации.
+pub(crate) struct TrustedProxies {
+    trusted: Vec<IpAddr>,
+}
+svod_kernel::port!(TrustedProxies, "AuthTrustedProxies");
+
+impl TrustedProxies {
     pub(crate) fn from_env() -> Result<Self> {
         let trusted = svod_kernel::config::str_var("SVOD_TRUSTED_PROXIES")
             .iter()
@@ -34,12 +89,11 @@ impl GeoIp {
             .map(|s| s.trim().parse::<IpAddr>().map(|ip| ip.to_canonical()))
             .collect::<Result<Vec<_>, _>>()
             .context("Invalid IP in SVOD_TRUSTED_PROXIES")?;
-        let database = std::env::var_os("SVOD_GEOIP_DATABASE_PATH")
-            .map(Self::open)
-            .transpose()?;
-        Ok(Self { database, trusted })
+        Ok(Self { trusted })
     }
+}
 
+impl GeoIp {
     fn open(path: impl AsRef<std::path::Path>) -> Result<Reader<Vec<u8>>> {
         let db = Reader::open_readfile(path).context("Cannot open SVOD_GEOIP_DATABASE_PATH")?;
         ensure!(
@@ -90,7 +144,9 @@ impl GeoIp {
             city: city.map(str::to_owned),
         })
     }
+}
 
+impl TrustedProxies {
     fn client(&self, peer: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
         let mut ip = peer.to_canonical();
         if !self.trusted.contains(&ip) {
@@ -131,7 +187,11 @@ impl FromRequestParts<AppState> for ClientIp {
             parts
                 .extensions
                 .get::<ConnectInfo<SocketAddr>>()
-                .and_then(|addr| state.require::<GeoIp>().client(addr.0.ip(), &parts.headers)),
+                .and_then(|addr| {
+                    state
+                        .require::<TrustedProxies>()
+                        .client(addr.0.ip(), &parts.headers)
+                }),
         ))
     }
 }
@@ -143,8 +203,7 @@ mod tests {
     #[test]
     fn only_trusted_peers_can_forward_addresses() -> Result<()> {
         let proxy = "127.0.0.1".parse()?;
-        let geo = GeoIp {
-            database: None,
+        let geo = TrustedProxies {
             trusted: vec![proxy],
         };
         let mut headers = HeaderMap::new();
@@ -167,7 +226,6 @@ mod tests {
             database: Some(GeoIp::open(std::env::var(
                 "SVOD_TEST_GEOIP_DATABASE_PATH",
             )?)?),
-            trusted: vec![],
         };
         for ip in ["81.2.69.142", "::ffff:81.2.69.142"] {
             let location = geo.lookup(ip.parse()?).context("expected London")?;

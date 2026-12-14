@@ -1,18 +1,11 @@
-//! Плагин «Аутентификация» — способы получить сессию и управление учётками (фаза 5).
-//!
-//! Вносит: локальный вход и двухфакторность (TOTP), ЕЛК/OIDC, токены регистрации
-//! и восстановление пароля, журнал входов, админку пользователей и выдачи ролей,
-//! мастер первичной настройки.
-//!
-//! `CurrentUser` остаётся контрактом ядра. Выбор JWT или проверки сессии
-//! в общей базе принадлежит продукту, а не вызывающим его обработчикам.
+//! Учётные записи и сессии PostgreSQL. Способы входа выбирает продукт.
 mod accounts;
 pub mod api_token;
 mod attempts;
 pub mod dto;
 pub mod geoip;
+pub use geoip::GeoIpPlugin;
 pub mod handlers;
-mod jwt;
 mod oauth;
 pub mod oidc;
 pub mod openapi;
@@ -56,9 +49,6 @@ pub struct AuthCtx {
     pub api_tokens: Arc<dyn ApiTokenRepo>,
     /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
     pub settings: Arc<dyn SettingsRepo>,
-    /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
-    /// токена. Служба, а не глобал: два приложения с разными секретами делили
-    /// первый, и сессия одного проходила в другом.
     pub session: Arc<dyn svod_kernel::session::Session>,
     /// Состояние приложения: вход обращается к швам платформы (перенос
     /// авторства при смене логина, наличие объектов для экрана настройки) —
@@ -82,19 +72,17 @@ impl FromRef<AppState> for AuthCtx {
     }
 }
 
-pub use handlers::{
-    client_meta, cookie_secure, directory, directory_entries, email_of, init, local_login_enabled,
-    session_cookie,
-};
+pub use handlers::local_login_enabled;
 pub use oidc::OidcConfig;
 
 /// Плагин аутентификации и учётных записей.
 pub struct AuthPlugin {
-    profile: Profile,
+    _private: (),
 }
 
-const MANAGED_PORTS: &[&str] = &[
+const CORE_PORTS: &[&str] = &[
     <dyn svod_kernel::session::Session>::NAME,
+    <dyn svod_kernel::session::SessionLayer>::NAME,
     <dyn svod_kernel::directory::Directory>::NAME,
     <dyn store::UserRepo>::NAME,
     <dyn store::LoginEventRepo>::NAME,
@@ -102,60 +90,13 @@ const MANAGED_PORTS: &[&str] = &[
     <dyn store::RegistrationRepo>::NAME,
     <dyn store::OidcGrantRepo>::NAME,
     <dyn store::ApiTokenRepo>::NAME,
-    geoip::GeoIp::NAME,
-    <dyn svod_kernel::session::SessionLayer>::NAME,
+    geoip::TrustedProxies::NAME,
     sessions::Sessions::NAME,
-    PasswordPolicy::NAME,
-    attempts::Attempts::NAME,
-    providers::PasswordLogin::NAME,
-    TotpPlugin::NAME,
 ];
-const SESSION_PORTS: &[&str] = MANAGED_PORTS.split_at(MANAGED_PORTS.len() - 4).0;
-const BASE_PORTS: &[&str] = SESSION_PORTS.split_at(SESSION_PORTS.len() - 2).0;
-const CORE_PORTS: &[&str] = &{
-    let mut ports = [providers::Core::NAME; SESSION_PORTS.len() + 1];
-    ports
-        .split_at_mut(SESSION_PORTS.len())
-        .0
-        .copy_from_slice(SESSION_PORTS);
-    ports
-};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Profile {
-    Classic,
-    Local,
-    Managed,
-    Core,
-}
-
-#[allow(non_upper_case_globals)]
-pub const AuthPlugin: AuthPlugin = AuthPlugin {
-    profile: Profile::Classic,
-};
 
 impl AuthPlugin {
-    pub const fn local() -> Self {
-        Self {
-            profile: Profile::Local,
-        }
-    }
-
-    pub const fn managed() -> Self {
-        Self {
-            profile: Profile::Managed,
-        }
-    }
-
-    /// Только сеансы, профили и управление учётными записями. Способы входа выбирает продукт.
     pub const fn core() -> Self {
-        Self {
-            profile: Profile::Core,
-        }
-    }
-
-    fn managed_sessions(&self) -> bool {
-        matches!(self.profile, Profile::Managed | Profile::Core)
+        Self { _private: () }
     }
 }
 
@@ -176,41 +117,35 @@ impl Plugin for AuthPlugin {
                 Storage::NAME,
                 <dyn svod_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
-            provides: match self.profile {
-                Profile::Core => CORE_PORTS,
-                Profile::Managed => MANAGED_PORTS,
-                _ => BASE_PORTS,
-            },
+            provides: CORE_PORTS,
             features: &[],
         }
     }
 
+    fn wire(&self, state: &AppState) {
+        user_admin::USER_CREATED.declare(state, || {
+            serde_json::json!({
+                "type": "object", "required": ["uid"], "additionalProperties": false,
+                "properties": {"uid": {"type": "string", "format": "uuid"}}
+            })
+        });
+    }
+
     fn configure(&self, platform: &AppState, settings: &svod_kernel::domain::settings::Settings) {
-        if self.profile == Profile::Classic {
-            oidc::configure(settings);
-        }
-        // Состояние первичной настройки (экран First Setup) собирает сам вход:
-        // это его экран. Раньше десять флагов для него заполняла оболочка —
-        // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
         let i = platform.install();
-        let oidc = (self.profile == Profile::Classic || platform.get::<OidcPlugin>().is_some())
-            && settings.oidc_configured();
-        let local_login = (self.profile != Profile::Core
-            || platform.get::<providers::PasswordLogin>().is_some())
-            && handlers::local_login_enabled();
-        let admin_access = oidc || crate::handlers::has_bootstrap_admin() || i.demo_data;
+        let oidc = platform.get::<OidcPlugin>().is_some() && settings.oidc_configured();
+        let local_login =
+            platform.get::<providers::PasswordLogin>().is_some() && handlers::local_login_enabled();
         crate::setup::init(crate::setup::SetupFlags {
             database: i.database,
-            strong_auth_secret: crate::handlers::strong_secret(
-                platform
-                    .get::<dyn svod_kernel::session::Session>()
-                    .as_deref(),
-            ),
+            strong_auth_secret: !platform
+                .require::<dyn svod_kernel::session::Session>()
+                .is_dev_secret("dev-insecure-secret-change-me"),
             oidc,
             demo_data: i.demo_data,
             cors_locked: i.cors_locked,
             prod_mode: i.prod_mode,
-            admin_access,
+            admin_access: oidc,
             mdm: settings.mdm_configured(),
             esb: settings.esb_configured(),
             local_login,
@@ -220,76 +155,36 @@ impl Plugin for AuthPlugin {
         }
     }
 
-    /// Свои таблицы учёток — свои реализации портов.
-    /// Свои переменные окружения плагин читает сам (секрет сессий, стартовый
-    /// админ, режимы входа) — вместе со своими таблицами.
     async fn provide_ports(
         &self,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
         let storage = platform.require::<Storage>();
-        // Механизм сессии — служба приложения: секрет читает плагин входа (он
-        // владеет входом), а разбирает cookie ядро. Раньше секрет лежал в
-        // глобальном `OnceLock`, общем на процесс.
-        let geo = tokio::task::spawn_blocking(geoip::GeoIp::from_env).await??;
-        platform.provide(Arc::new(geo));
-        let session = Arc::new(handlers::init_profile(
-            platform.install(),
-            platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
-            self.profile != Profile::Classic,
-        )?);
-        platform.provide::<dyn svod_kernel::session::Session>(session.clone());
-        platform.provide(session);
+        platform.provide(Arc::new(geoip::TrustedProxies::from_env()?));
+        platform.provide::<dyn svod_kernel::session::Session>(Arc::new(
+            sessions::SessionSecret::from_env()?,
+        ));
         accounts::provide(&storage, platform);
-        if self.managed_sessions() {
-            sessions::install(platform, &storage)?;
-        }
-        match self.profile {
-            Profile::Classic => {
-                providers::install_tokens(platform, false)?;
-                oidc::provide(platform);
-            }
-            Profile::Managed => {
-                providers::install_password(platform).await?;
-                platform.provide(Arc::new(TotpPlugin));
-            }
-            Profile::Core => {
-                platform.provide(Arc::new(providers::Core));
-            }
-            Profile::Local => {}
-        }
+        sessions::install(platform, &storage)?;
 
         Ok(())
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
         use utoipa::OpenApi;
-        if self.profile == Profile::Classic {
-            return Some(openapi::PluginApi::openapi());
-        }
         let mut doc = openapi::CoreApi::openapi();
-        if self.managed_sessions() {
-            doc.merge(sessions::ManagedApi::openapi());
-        }
-        if self.profile != Profile::Core {
-            doc.merge(openapi::password(self.managed_sessions()));
-            doc.merge(openapi::TotpApi::openapi());
-        }
+        doc.merge(sessions::ManagedApi::openapi());
         Some(doc)
     }
 
     /// Свои таблицы плагин привозит с собой.
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
-        if self.managed_sessions() {
-            &schema_sql::MANAGED
-        } else {
-            schema_sql::MIGRATIONS
-        }
+        &schema_sql::MANAGED
     }
 
     fn routes(&self) -> axum::Router<AppState> {
-        let mut router = axum::Router::new()
-            .route("/me", get(handlers::me_with_session))
+        axum::Router::new()
+            .route("/me", get(handlers::me))
             .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/me/timezone", put(handlers::set_my_timezone))
             .route("/roles", get(handlers::roles))
@@ -303,26 +198,9 @@ impl Plugin for AuthPlugin {
             .route("/admin/users/{id}/logins", get(user_admin::user_logins))
             .route("/setup/state", get(setup::state))
             .route("/setup/status", get(setup::status))
-            .route("/setup/complete", post(setup::complete));
-        if self.managed_sessions() {
-            router = router.merge(sessions::routes());
-        } else {
-            router = router.route("/auth/logout", post(handlers::logout));
-        }
-        if self.profile == Profile::Core {
-            return router.route("/auth/providers", get(providers::available));
-        }
-        router = router
-            .route("/auth/providers", get(oidc::providers))
-            .merge(providers::password_routes(self.managed_sessions()))
-            .merge(providers::totp_routes(self.managed_sessions()));
-        if self.profile == Profile::Classic {
-            router = router
-                .merge(oidc::routes(false))
-                .merge(ApiTokenPlugin.routes())
-                .merge(OAuthPlugin.routes());
-        }
-        router
+            .route("/setup/complete", post(setup::complete))
+            .route("/auth/providers", get(providers::available))
+            .merge(sessions::routes())
     }
 }
 

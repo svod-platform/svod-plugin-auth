@@ -18,11 +18,10 @@ pub struct OidcConfig {
     pub post_login_url: String,
 }
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::{
-    Json,
     extract::Query,
     response::{IntoResponse, Redirect, Response},
 };
@@ -32,44 +31,17 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use svod_kernel::domain::access::Role;
+use svod_kernel::AppState;
 
 pub(crate) mod managed;
 
-pub(crate) fn provide(platform: &mut svod_kernel::platform::Platform) {
-    platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(Arc::new(BearerResolver {
-        users: platform.require::<dyn crate::store::UserRepo>(),
-    }));
-}
-
-pub(crate) fn configure(settings: &svod_kernel::domain::settings::Settings) {
-    let cfg = crate::oidc_config(settings);
-    let secret = std::env::var("AUTH_SECRET").unwrap_or_default();
-    let auto = !svod_kernel::config::flag("DISABLE_OIDC_AUTO_REDIRECT");
-    tokio::spawn(init(cfg, secret, auto));
-}
-
-pub(crate) fn routes(server_sessions: bool) -> axum::Router<svod_kernel::AppState> {
+pub(crate) fn routes() -> axum::Router<AppState> {
     use crate::user_admin;
-    use axum::routing::{delete, get};
+    use axum::routing::{delete, get, post};
     axum::Router::new()
-        .route(
-            "/auth/oidc/login",
-            if server_sessions {
-                get(managed::login)
-            } else {
-                get(login)
-            },
-        )
+        .route("/auth/oidc/login", get(managed::login))
         .route("/auth/oidc/callback", get(callback))
-        .route(
-            "/auth/oidc/logout",
-            if server_sessions {
-                axum::routing::post(managed::logout)
-            } else {
-                get(logout)
-            },
-        )
+        .route("/auth/oidc/logout", post(managed::logout))
         .route(
             "/admin/oidc-role-grants",
             get(user_admin::list_oidc_grants).post(user_admin::create_oidc_grant),
@@ -98,20 +70,59 @@ struct Runtime {
     end_session_endpoint: Option<String>,
     secret: String,
     http: reqwest::Client,
+    jwks: RwLock<Option<KeyCache>>,
 }
 
 // RwLock+Arc (не OnceLock): Runtime переинициализируется на лету при сохранении
 // настроек ЕЛК в админке (DB + env-override) с повторным discovery. Читатели
 // берут owned Arc и держат его через .await (lock сразу отпускается).
-static RT: RwLock<Option<Arc<Runtime>>> = RwLock::new(None);
-static AUTO_REDIRECT: OnceLock<bool> = OnceLock::new();
-/// Секрет подписи tx-cookie — сохраняется на старте, чтобы `reconfigure` мог
-/// пересобрать Runtime без проброса секрета из хендлера настроек.
-static SECRET: OnceLock<String> = OnceLock::new();
+pub(crate) struct Client {
+    runtime: RwLock<Option<Arc<Runtime>>>,
+    secret: String,
+    auto_redirect: bool,
+}
+svod_kernel::port!(Client, "OidcRuntime");
 
-/// Авто-редирект на ЕЛК при отключённом локальном входе (вместо показа кнопки).
-pub fn auto_redirect_enabled() -> bool {
-    AUTO_REDIRECT.get().copied().unwrap_or(true)
+impl Client {
+    pub(crate) fn new(secret: String) -> Self {
+        Self {
+            runtime: RwLock::new(None),
+            secret,
+            auto_redirect: !svod_kernel::config::flag("DISABLE_OIDC_AUTO_REDIRECT"),
+        }
+    }
+
+    fn runtime(&self) -> Option<Arc<Runtime>> {
+        self.runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn configure(&self, cfg: Option<OidcConfig>) -> Result<(), String> {
+        let runtime = match cfg {
+            Some(cfg) => Some(Arc::new(
+                build_runtime(cfg, self.secret.clone())
+                    .await
+                    .ok_or_else(|| {
+                        "OIDC discovery не удался: проверьте issuer и доступность Keycloak"
+                            .to_owned()
+                    })?,
+            )),
+            None => None,
+        };
+        *self
+            .runtime
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+        Ok(())
+    }
+}
+
+pub fn auto_redirect_enabled(state: &AppState) -> bool {
+    state
+        .get::<Client>()
+        .is_some_and(|client| client.auto_redirect && client.runtime().is_some())
 }
 
 #[derive(Deserialize)]
@@ -141,6 +152,7 @@ async fn build_runtime(cfg: OidcConfig, secret: String) -> Option<Runtime> {
                 Ok(d) => {
                     tracing::info!("OIDC enabled: issuer {}", cfg.issuer);
                     Some(Runtime {
+                        jwks: RwLock::new(None),
                         cfg,
                         auth_endpoint: d.authorization_endpoint,
                         token_endpoint: d.token_endpoint,
@@ -167,68 +179,22 @@ async fn build_runtime(cfg: OidcConfig, secret: String) -> Option<Runtime> {
     }
 }
 
-/// Discovery при старте. Если OIDC выключен или Keycloak недоступен — остаётся
-/// только локальный вход (флаг `enabled()` = false).
-pub async fn init(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool) {
-    init_runtime(cfg, secret, auto_redirect, false).await;
+/// Изменить настройки OIDC зарегистрированного приложения. Если discovery не
+/// удался, прежние настройки остаются в силе.
+pub async fn reconfigure(state: &AppState, cfg: Option<OidcConfig>) -> Result<(), String> {
+    state
+        .get::<Client>()
+        .ok_or_else(|| "OidcPlugin не подключён".to_owned())?
+        .configure(cfg)
+        .await
 }
 
-async fn init_runtime(cfg: Option<OidcConfig>, secret: String, auto_redirect: bool, managed: bool) {
-    let _ = AUTO_REDIRECT.set(auto_redirect);
-    let _ = SECRET.set(secret.clone());
-    let rt = match cfg {
-        None => {
-            tracing::info!("OIDC disabled (issuer not set) — local login");
-            None
-        }
-        Some(cfg) => build_runtime(cfg, secret).await,
-    };
-    if !managed && rt.is_some() && bearer_audience().is_empty() {
-        tracing::warn!(
-            "Bearer-токены провайдера принимаются без проверки адресата: \
-             задайте {АДРЕСАТ}, чтобы не пускать токены чужих приложений realm-а"
-        );
-    }
-    *RT.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = rt.map(Arc::new);
+pub fn enabled(state: &AppState) -> bool {
+    runtime(state).is_some()
 }
 
-/// Переинициализация при сохранении настроек ЕЛК в админке. Возвращает `Err`,
-/// если ЕЛК сконфигурирован, но discovery не удался — прежний Runtime при этом
-/// сохраняется (вход не ломается).
-pub async fn reconfigure(cfg: Option<OidcConfig>) -> Result<(), String> {
-    let secret = SECRET.get().cloned().unwrap_or_default();
-    match cfg {
-        None => {
-            *RT.write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            tracing::info!("OIDC disabled via settings — local login");
-            Ok(())
-        }
-        Some(cfg) => match build_runtime(cfg, secret).await {
-            Some(r) => {
-                *RT.write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(r));
-                Ok(())
-            }
-            None => Err(
-                "OIDC discovery не удался: проверьте issuer и доступность Keycloak. \
-                 Прежняя конфигурация ЕЛК сохранена."
-                    .into(),
-            ),
-        },
-    }
-}
-
-pub fn enabled() -> bool {
-    RT.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
-}
-fn rt() -> Option<Arc<Runtime>> {
-    RT.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+fn runtime(state: &AppState) -> Option<Arc<Runtime>> {
+    state.get::<Client>()?.runtime()
 }
 
 fn b64url(bytes: impl AsRef<[u8]>) -> String {
@@ -296,32 +262,8 @@ pub struct AuthProviders {
     pub oidc_auto_redirect: bool,
 }
 
-/// Доступные способы входа (ЕЛК / локальный) — для SPA. Публично.
-#[utoipa::path(
-    get, path = "/api/v1/auth/providers", tag = "auth",
-    description = "Доступные способы входа (ЕЛК / локальный) и поведение авто-редиректа.",
-    responses((status = 200, body = AuthProviders))
-)]
-pub async fn providers() -> Json<AuthProviders> {
-    Json(AuthProviders {
-        oidc: enabled(),
-        local_login: crate::handlers::local_login_enabled(),
-        oidc_auto_redirect: auto_redirect_enabled(),
-    })
-}
-
-/// Старт входа через ЕЛК: PKCE/state/nonce → редирект на Keycloak.
-#[utoipa::path(
-    get, path = "/api/v1/auth/oidc/login", tag = "auth",
-    description = "Старт входа через ЕЛК (Keycloak, Authorization Code + PKCE) — 303-редирект на страницу входа Keycloak.",
-    responses((status = 303, description = "Редирект на Keycloak (или на /login?error при выключенном OIDC)"))
-)]
-pub async fn login(jar: CookieJar) -> Response {
-    start_login(jar, crate::handlers::cookie_secure())
-}
-
-fn start_login(jar: CookieJar, secure: bool) -> Response {
-    let Some(rt) = rt() else {
+fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
+    let Some(rt) = runtime(state) else {
         return Redirect::to("/login?error=oidc_disabled").into_response();
     };
     // PKCE: verifier — 64 hex-символа (два uuid), challenge = base64url(sha256).
@@ -406,7 +348,7 @@ pub async fn callback(
     client: crate::geoip::ClientIp,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let Some(rt) = rt() else {
+    let Some(rt) = runtime(&cx.platform) else {
         return Redirect::to("/login?error=oidc_disabled").into_response();
     };
     let fail = |jar: CookieJar, reason: &str| -> Response {
@@ -455,82 +397,13 @@ pub async fn callback(
         }
     };
 
-    if cx.platform.get::<crate::OidcPlugin>().is_some() {
-        return match managed::complete(&cx, &rt, &claims, client, &headers, jar.clone()).await {
-            Ok(jar) => finish_login(jar, token.id_token, &rt, managed::secure(&cx.platform)),
-            Err(error) => {
-                tracing::warn!(%error, "Cannot establish OIDC session");
-                fail(jar, "user")
-            }
-        };
-    }
-
-    // sub нашей сессии = preferred_username (= created_by в сидах), а не uuid sub.
-    let name = claims
-        .name
-        .clone()
-        .unwrap_or_else(|| claims.preferred_username.clone());
-    // Роль берём ИЗ НАШЕЙ БД, а не из ролей чужого realm Keycloak: при первом входе
-    // заводим пользователя как Reader, дальше роль назначает админ в «Пользователях».
-    // Второй элемент — прежний логин, если запись подхватили по почте: тогда за
-    // человеком нужно перенести и то, что подписано логином (уведомления).
-    let (lu, renamed_from) = match cx
-        .users
-        .upsert_oidc_user(&claims.preferred_username, &name, claims.email.as_deref())
-        .await
-    {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!("OIDC upsert user: {e}");
-            return fail(jar, "user");
-        }
-    };
-    if !lu.active {
-        return fail(jar, "inactive");
-    }
-    // Логин сменился — двигаем за человеком чужие данные, подписанные логином
-    // (уведомления и т.п.). Свои таблицы auth перенёс уже сам, в хранилище.
-    if let Some(prev) = renamed_from {
-        let moved =
-            svod_kernel::authorship::reassign(&cx.platform, prev.clone(), lu.username.clone())
-                .await;
-        if moved > 0 {
-            tracing::info!(
-                "ЕЛК: перенесено записей {moved} с логина {prev} на {}",
-                lu.username
-            );
-        }
-        // Личность в API-токенах — снимок на момент их создания, и он остаётся
-        // со старым логином: `/me` по токену показывал бы прежнее имя, тогда
-        // как авторство записей уже переехало. Токены найдутся по стабильному
-        // uid — секрет для этого не нужен.
-        match cx
-            .api_tokens
-            .refresh_api_token_owner(&lu.id.to_string(), &lu.username, &lu.name, &lu.role)
-            .await
-        {
-            Ok(n) if n > 0 => tracing::info!("ЕЛК: обновлён снимок личности в {n} API-токенах"),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("снимок личности в API-токенах не обновлён: {e}"),
+    match managed::complete(&cx, &rt, &claims, client, &headers, jar.clone()).await {
+        Ok(jar) => finish_login(jar, token.id_token, &rt, managed::secure(&cx.platform)),
+        Err(error) => {
+            tracing::warn!(%error, "Cannot establish OIDC session");
+            fail(jar, "user")
         }
     }
-    record_login(&cx, &claims.preferred_username, client, &headers).await;
-    let role = Role::new(lu.role.clone());
-    // uid актора = наш LocalUser.id — совпадает с тем, что кладёт Directory для
-    // OIDC-юзера (source=oidc), чтобы uid→username резолвился. Логин сессии
-    // (`sub`) остаётся preferred_username, как и прежде — домен пока читает его.
-    let uid = lu.id.to_string();
-    let Ok(session) =
-        crate::handlers::issue_cookie(&cx, client, &uid, &claims.preferred_username, &name, role)
-    else {
-        return fail(jar, "session");
-    };
-    finish_login(
-        jar.add(session),
-        token.id_token,
-        &rt,
-        crate::handlers::cookie_secure(),
-    )
 }
 
 async fn record_login(
@@ -569,20 +442,7 @@ fn finish_login(jar: CookieJar, id_token: String, rt: &Runtime, secure: bool) ->
     (jar, Redirect::to(&rt.cfg.post_login_url)).into_response()
 }
 
-/// Выход через ЕЛК: очистка cookie + end-session в Keycloak.
-#[utoipa::path(
-    get, path = "/api/v1/auth/oidc/logout", tag = "auth",
-    description = "Выход: очищает cookie-сессию и, если вход был через ЕЛК, уводит браузер на end-session Keycloak (завершает SSO-сессию); иначе — на страницу входа.",
-    responses((status = 303, description = "Редирект на end-session Keycloak или на страницу входа"))
-)]
-pub async fn logout(jar: CookieJar) -> Response {
-    end_session(
-        jar.remove(Cookie::build(crate::handlers::COOKIE).path("/").build()),
-        crate::handlers::cookie_secure(),
-    )
-}
-
-fn end_session(jar: CookieJar, secure: bool) -> Response {
+fn end_session(state: &AppState, jar: CookieJar, secure: bool) -> Response {
     // Полный выход: гасим и нашу сессию, и сессию ЕЛК.
     //
     // Раньше гасили только свою. Сессия ЕЛК оставалась, и следующий человек за
@@ -591,7 +451,7 @@ fn end_session(jar: CookieJar, secure: bool) -> Response {
     // сервисах вуза — это осознанно, решение 05.10.2026.
     let id_token = jar.get(ID_COOKIE).map(|c| c.value().to_string());
     let jar = jar.remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
-    let to_elk = rt().and_then(|rt| {
+    let to_elk = runtime(state).and_then(|rt| {
         let end = rt.end_session_endpoint.as_deref()?;
         let state = uuid::Uuid::new_v4().simple().to_string();
         let url = end_session_url(
@@ -722,16 +582,8 @@ async fn validate_id_token(
 //    HS256, где нашим «ключом» окажется публичный ключ, который он и так знает.
 // 2. Издатель. Токен чужого realm-а нам никто.
 // 3. Срок. Проверяет `Validation` по `exp`.
-// 4. Адресат (`aud`), если задан `OIDC_BEARER_AUDIENCE`. Без этой проверки
-//    годится токен, выданный ЛЮБОМУ приложению того же realm-а: человек вошёл
-//    в соседний сервис, а его токен открывает и нас. Настройка, а не правило по
-//    умолчанию: пока клиенты регистрировались динамически, адресат заранее не
-//    был известен, и продукты платформы, которые на это опираются, не должны
-//    потерять вход с обновлением плагина.
-// 5. ЧЕЛОВЕК ДОЛЖЕН БЫТЬ У НАС. Это главное ограничение, и оно не техническое,
-//    а по смыслу: токен нашего realm-а может получить кто угодно, кого туда
-//    пустят. Проверки подписи мало. Пускаем только тех, у кого есть активная
-//    локальная учётка. Незнакомец с технически валидным токеном остаётся гостем.
+// 4. Адресат (`aud`) из OIDC_BEARER_AUDIENCE. Если список пуст, Bearer отключён.
+// 5. Связь (issuer, sub) с активной учётной записью из auth_oidc_subjects.
 //
 // Права берутся из НАШЕЙ учётки, а не из ролей в токене: роли в Keycloak
 // принадлежат Keycloak, а кто у нас менеджер — знаем мы.
@@ -740,10 +592,8 @@ async fn validate_id_token(
 /// Для MCP это адрес ресурса из его метаданных (RFC 9728), например
 /// `https://mcp.example.ru/mcp`; в Keycloak его кладёт в токен audience-mapper
 /// клиента.
-const АДРЕСАТ: &str = "OIDC_BEARER_AUDIENCE";
-
 fn bearer_audience() -> Vec<String> {
-    parse_audiences(svod_kernel::config::str_var(АДРЕСАТ).as_deref())
+    parse_audiences(svod_kernel::config::str_var("OIDC_BEARER_AUDIENCE").as_deref())
 }
 
 fn parse_audiences(v: Option<&str>) -> Vec<String> {
@@ -761,29 +611,21 @@ fn parse_audiences(v: Option<&str>) -> Vec<String> {
 const JWKS_TTL: Duration = Duration::from_secs(3600);
 
 struct KeyCache {
-    issuer: String,
     retrieved: std::time::Instant,
     keys: Arc<Vec<Jwk>>,
 }
-static JWKS_CACHE: RwLock<Option<KeyCache>> = RwLock::new(None);
 
 #[derive(Deserialize)]
 struct AccessClaims {
     sub: Option<String>,
-    /// Логин человека у провайдера. Ему должен соответствовать наш `username`.
-    preferred_username: Option<String>,
-    /// Запасной вариант, если провайдер не отдал логин.
-    #[serde(default)]
-    email: Option<String>,
 }
 
 /// Ключи издателя: из памяти, если свежие. `force` — перечитать не глядя на срок
 /// (зовём, когда `kid` из токена не нашёлся: скорее всего, ключи повернули).
 async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
     if !force
-        && let Ok(g) = JWKS_CACHE.read()
+        && let Ok(g) = rt.jwks.read()
         && let Some(cache) = g.as_ref()
-        && cache.issuer == rt.cfg.issuer
         && cache.retrieved.elapsed() < JWKS_TTL
     {
         return Some(cache.keys.clone());
@@ -800,9 +642,8 @@ async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
         .await
         .ok()?;
     let keys = Arc::new(jwks.keys);
-    if let Ok(mut g) = JWKS_CACHE.write() {
+    if let Ok(mut g) = rt.jwks.write() {
         *g = Some(KeyCache {
-            issuer: rt.cfg.issuer.clone(),
             retrieved: std::time::Instant::now(),
             keys: keys.clone(),
         });
@@ -816,6 +657,7 @@ async fn verify_access_token(
     token: &str,
     audiences: &[String],
 ) -> Option<AccessClaims> {
+    let validation = validation(&rt.cfg.issuer, audiences)?;
     let header = jsonwebtoken::decode_header(token).ok()?;
     let kid = header.kid?;
     // Сначала из памяти; не нашли ключ — перечитываем и пробуем ещё раз.
@@ -826,124 +668,36 @@ async fn verify_access_token(
     let key = keys.iter().find(|k| k.kid.as_deref() == Some(&kid))?;
     let dk = DecodingKey::from_rsa_components(&key.n, &key.e).ok()?;
 
-    // Алгоритм наш, не из токена. Адресат — если задан, см. вводный комментарий.
-    decode::<AccessClaims>(token, &dk, &validation(&rt.cfg.issuer, audiences))
+    // Алгоритм, издатель и адресат заданы приложением.
+    decode::<AccessClaims>(token, &dk, &validation)
         .ok()
         .map(|d| d.claims)
 }
 
 /// Правила проверки токена — отдельно, чтобы их можно было прочитать и проверить
 /// тестом, а не выискивать среди сетевых вызовов.
-fn validation(issuer: &str, audience: &[String]) -> Validation {
-    let mut val = Validation::new(Algorithm::RS256);
-    val.set_issuer(&[issuer]);
+fn validation(issuer: &str, audience: &[String]) -> Option<Validation> {
     if audience.is_empty() {
-        val.validate_aud = false;
-    } else {
-        val.set_audience(audience);
-    }
-    val
-}
-
-/// Резолвер Bearer-токенов провайдера для ядра.
-pub struct BearerResolver {
-    pub users: Arc<dyn crate::store::UserRepo>,
-}
-
-#[async_trait::async_trait]
-impl svod_kernel::session::OidcTokenResolver for BearerResolver {
-    async fn resolve(
-        &self,
-        bearer: &str,
-        model: Option<Arc<svod_kernel::authz::RoleModel>>,
-    ) -> Option<svod_kernel::domain::access::AuthUser> {
-        // Похоже ли это вообще на JWT: три части через точку. Дешёвая отсечка,
-        // чтобы не дёргать разбор на каждой опечатке в заголовке.
-        if bearer.split('.').count() != 3 {
-            return None;
-        }
-        let rt = rt()?;
-        let claims = verify_access_token(&rt, bearer, &bearer_audience()).await?;
-        let логин = claims.preferred_username.or(claims.email)?;
-
-        identity_of(self.users.as_ref(), &логин, model).await
-    }
-}
-
-/// Логин от провайдера → наша личность. Вынесено из резолвера, потому что это и
-/// есть решающее правило доступа: чужой человек с валидной подписью нам никто.
-async fn identity_of(
-    users: &dyn crate::store::UserRepo,
-    логин: &str,
-    model: Option<Arc<svod_kernel::authz::RoleModel>>,
-) -> Option<svod_kernel::domain::access::AuthUser> {
-    // Учёток у нас девять, поэтому перебор списка дешевле отдельной ручки в
-    // хранилище. Появятся сотни — завести поиск по логину в UserRepo.
-    let u = users
-        .list_local_users()
-        .await
-        .ok()?
-        .into_iter()
-        .find(|u| u.username == логин)?;
-    // Отключённая учётка не пускается: иначе отобранный доступ живёт ровно
-    // столько, сколько не истёк выданный провайдером токен.
-    if !u.active {
         return None;
     }
-    Some(svod_kernel::domain::access::AuthUser {
-        uid: u.id.to_string(),
-        sub: u.username,
-        name: u.name,
-        role: svod_kernel::domain::access::Role::new(u.role),
-        model,
-    })
+    let mut val = Validation::new(Algorithm::RS256);
+    val.set_issuer(&[issuer]);
+    val.set_audience(audience);
+    Some(val)
 }
 
 #[cfg(test)]
 mod bearer_tests {
     use super::*;
-    use crate::pg::MemAuth;
-    use crate::store::{LocalUserNew, UserRepo};
-
-    async fn test_store_with_user(
-        username: &str,
-        role: &str,
-        active: bool,
-    ) -> anyhow::Result<MemAuth> {
-        let m = MemAuth::default();
-        let u = m
-            .create_local_user(LocalUserNew {
-                username: username.into(),
-                name: "Человек".into(),
-                email: None,
-                role: role.into(),
-                password_hash: String::new(),
-                created_by: "тест".into(),
-            })
-            .await?;
-        if !active {
-            m.update_local_user(
-                u.id,
-                u.username.clone(),
-                u.name.clone(),
-                None,
-                u.role.clone(),
-                false,
-            )
-            .await?;
-        }
-        Ok(m)
-    }
-
-    /// Алгоритм задаём мы, а не токен. Иначе подделыватель объявит `alg: none`
-    /// либо HS256, где «ключом» станет публичный ключ, известный всем.
     #[test]
-    fn validation_pins_algorithm_and_issuer() {
-        let v = validation("https://auth.example/realms/x", &[]);
+    fn validation_pins_algorithm_and_issuer() -> anyhow::Result<()> {
+        let v = validation("https://auth.example/realms/x", &["svc".into()])
+            .ok_or_else(|| anyhow::anyhow!("no validation for configured audience"))?;
         assert!(v.algorithms.contains(&Algorithm::RS256));
         assert_eq!(v.algorithms.len(), 1, "ровно один алгоритм, без выбора");
-        assert!(!v.validate_aud, "адресат не задан — не сверяем, как раньше");
+        assert!(v.validate_aud);
         assert!(v.iss.is_some(), "издатель обязан проверяться");
+        Ok(())
     }
 
     #[test]
@@ -980,10 +734,13 @@ mod bearer_tests {
 
     fn accepts_token(t: &str, адресаты: &[&str]) -> jsonwebtoken::errors::Result<bool> {
         let адресаты: Vec<String> = адресаты.iter().map(|s| s.to_string()).collect();
+        let Some(validation) = validation(ИЗДАТЕЛЬ, &адресаты) else {
+            return Ok(false);
+        };
         Ok(decode::<AccessClaims>(
             t,
             &DecodingKey::from_rsa_components(МОДУЛЬ, "AQAB")?,
-            &validation(ИЗДАТЕЛЬ, &адресаты),
+            &validation,
         )
         .is_ok())
     }
@@ -1008,44 +765,8 @@ mod bearer_tests {
     }
 
     #[test]
-    fn unconfigured_audience_accepts_any_recipient() -> anyhow::Result<()> {
-        assert!(accepts_token(
-            &test_token(serde_json::json!("account"))?,
-            &[]
-        )?);
-        Ok(())
-    }
-
-    /// Главное ограничение: пускаем только своих. Провайдер может выдать токен
-    /// кому угодно из своего каталога — у нас работают девять человек.
-    #[tokio::test]
-    async fn unknown_user_is_denied() -> anyhow::Result<()> {
-        let m = test_store_with_user("badlord", "admin", true).await?;
-        assert!(identity_of(&m, "посторонний", None).await.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn known_user_keeps_local_role() -> anyhow::Result<()> {
-        let m = test_store_with_user("h.salekh", "manager", true).await?;
-        let u = identity_of(&m, "h.salekh", None)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("known user missing"))?;
-        assert_eq!(u.sub, "h.salekh");
-        assert_eq!(
-            u.role.key(),
-            "manager",
-            "роль берём из НАШЕЙ учётки, а не из токена"
-        );
-        Ok(())
-    }
-
-    /// Отключённая учётка не должна жить до истечения чужого токена.
-    #[tokio::test]
-    async fn disabled_account_is_denied() -> anyhow::Result<()> {
-        let m = test_store_with_user("уволенный", "employee", false).await?;
-        assert!(identity_of(&m, "уволенный", None).await.is_none());
-        Ok(())
+    fn unconfigured_audience_disables_bearer_login() {
+        assert!(validation(ИЗДАТЕЛЬ, &[]).is_none());
     }
 }
 

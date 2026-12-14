@@ -82,7 +82,7 @@ impl Policy {
             secret.trim().len() >= 32,
             "AUTH_SECRET must contain at least 32 bytes"
         );
-        let secure = flag("SECURE", prod || crate::handlers::cookie_secure())?;
+        let secure = flag("SECURE", prod || svod_kernel::config::flag("COOKIE_SECURE"))?;
         let same_site = match setting("SAME_SITE", "Lax")?.to_ascii_lowercase().as_str() {
             "strict" => SameSite::Strict,
             "lax" => SameSite::Lax,

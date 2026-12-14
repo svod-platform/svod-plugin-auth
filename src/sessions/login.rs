@@ -108,7 +108,13 @@ async fn check_factor(cx: &AuthCtx, user: &CurrentUser) -> Result<(), AttemptErr
     cx.platform.require::<Attempts>().factor(&user.0.sub).await
 }
 
-pub(super) async fn enable(
+#[utoipa::path(
+    post, path = "/api/v1/auth/totp/enable", tag = "auth",
+    description = "Подтвердить код и включить 2FA. Возвращает резервные коды (показываются один раз).",
+    request_body = TotpCodeRequest,
+    responses((status = 200, body = handlers::TotpEnableResponse), (status = 400), (status = 401))
+)]
+pub(crate) async fn enable(
     State(cx): State<AuthCtx>,
     user: CurrentUser,
     jar: CookieJar,
@@ -120,7 +126,13 @@ pub(super) async fn enable(
     Ok((sessions.clear(jar), result))
 }
 
-pub(super) async fn disable(
+#[utoipa::path(
+    post, path = "/api/v1/auth/totp/disable", tag = "auth",
+    description = "Отключить 2FA (нужен действующий код из приложения или резервный код).",
+    request_body = TotpCodeRequest,
+    responses((status = 204), (status = 400), (status = 401))
+)]
+pub(crate) async fn disable(
     State(cx): State<AuthCtx>,
     user: CurrentUser,
     jar: CookieJar,
@@ -160,7 +172,13 @@ async fn complete(
     ))
 }
 
-pub(super) async fn password(
+#[utoipa::path(
+    post, path = "/api/v1/auth/login", tag = "auth",
+    description = "Локальный вход по логину/паролю (принимает логин ИЛИ почту) — ставит cookie-сессию.",
+    request_body = LoginRequest,
+    responses((status = 200, body = LoginResponse), (status = 401), (status = 403), (status = 409), (status = 429))
+)]
+pub(crate) async fn password(
     State(cx): State<AuthCtx>,
     jar: CookieJar,
     headers: HeaderMap,
@@ -227,7 +245,13 @@ pub(super) async fn password(
     complete(&cx, jar, headers, client, user, revision).await
 }
 
-pub(super) async fn factor(
+#[utoipa::path(
+    post, path = "/api/v1/auth/login/totp", tag = "auth",
+    description = "Шаг 2 входа: код второго фактора (из приложения или резервный). Нужна pre2fa-cookie.",
+    request_body = TotpCodeRequest,
+    responses((status = 200, body = LoginResponse), (status = 401), (status = 403), (status = 409), (status = 429))
+)]
+pub(crate) async fn factor(
     State(cx): State<AuthCtx>,
     jar: CookieJar,
     headers: HeaderMap,

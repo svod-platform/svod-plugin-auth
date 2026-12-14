@@ -171,6 +171,19 @@ pub(crate) static MANAGED: std::sync::LazyLock<Vec<Migration>> = std::sync::Lazy
         Migration::new("2026-12-14-010000_auth_sessions", crate::sessions::SQL),
         Migration::new("2026-12-14-010001_auth_passwords", crate::password::SQL),
         Migration::new("2026-12-14-010002_auth_attempts", crate::attempts::SQL),
+        Migration::new(
+            "2026-12-15-010000_auth_rename",
+            "CREATE FUNCTION svod_auth_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE user_totp SET username=NEW.username WHERE username=OLD.username;
+    UPDATE totp_recovery_codes SET username=NEW.username WHERE username=OLD.username;
+    UPDATE user_login_events SET username=NEW.username WHERE username=OLD.username;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER svod_auth_username_changed AFTER UPDATE OF username ON local_users
+FOR EACH ROW WHEN (OLD.username IS DISTINCT FROM NEW.username)
+EXECUTE FUNCTION svod_auth_rename();",
+        ),
     ]);
     migrations
 });

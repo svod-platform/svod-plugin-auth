@@ -24,6 +24,13 @@ use svod_kernel::domain::access::AuthUser;
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
 
+pub(crate) const USER_CREATED: svod_kernel::events::SystemTopic =
+    svod_kernel::events::SystemTopic {
+        source: "svod.auth",
+        topic: "user.created",
+        version: 1,
+    };
+
 pub(crate) fn require_admin(user: &AuthUser) -> ApiResult<()> {
     if user.is_guest() {
         return Err(AppError::Unauthorized);
@@ -74,16 +81,6 @@ pub fn valid_role(model: Option<&svod_kernel::authz::RoleModel>, s: &str) -> Api
 
 fn keeps_admin(model: Option<&svod_kernel::authz::RoleModel>, role: &str, active: bool) -> bool {
     active && model.is_some_and(|m| m.has_cap(role, svod_kernel::authz::caps::ADMIN))
-}
-
-/// Минимальные требования к паролю.
-pub fn check_password(p: &str) -> ApiResult<()> {
-    if p.chars().count() < 8 {
-        return Err(AppError::BadRequest(
-            "Пароль должен быть не короче 8 символов".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Нормализация логина: нижний регистр, латиница/цифры/`._-@`.
@@ -159,6 +156,17 @@ pub async fn create_user(
         })
         .await?;
     notify_user_changed(&cx, &created.username, &user);
+    if let Err(error) = USER_CREATED
+        .emit(
+            &cx.platform,
+            Some(created.id.to_string()),
+            serde_json::json!({"uid": created.id}),
+        )
+        .await
+    {
+        // The account already exists; returning a creation error would encourage an invalid retry.
+        tracing::error!(%error, "Не удалось опубликовать user.created");
+    }
     Ok((StatusCode::CREATED, Json(view(created))))
 }
 
@@ -198,19 +206,12 @@ pub async fn update_user(
         Some(u) => norm_username(u)?,
         None => target.username.clone(),
     };
-    if new_username != target.username {
-        if users
+    if new_username != target.username
+        && users
             .iter()
             .any(|x| x.id != id && x.username == new_username)
-        {
-            return Err(AppError::BadRequest("Такой логин уже занят".into()));
-        }
-        svod_kernel::authorship::reassign(
-            &cx.platform,
-            target.username.clone(),
-            new_username.clone(),
-        )
-        .await;
+    {
+        return Err(AppError::BadRequest("Такой логин уже занят".into()));
     }
     // Почта: отсутствует — не трогаем; пустая — очищаем; иначе — ставим (в нижнем регистре).
     let email = match &req.email {
@@ -225,10 +226,13 @@ pub async fn update_user(
         .update_local_user(id, new_username, name, email, role, req.active)
         .await?
         .ok_or(AppError::NotFound)?;
-    if !updated.active || target.role != updated.role || target.username != updated.username {
-        cx.platform
-            .require::<crate::jwt::JwtSession>()
-            .revoke_user(id);
+    if updated.username != target.username {
+        svod_kernel::authorship::reassign(
+            &cx.platform,
+            target.username.clone(),
+            updated.username.clone(),
+        )
+        .await;
     }
     // Личность в API-токенах — снимок на момент создания, и он не следил за
     // учёткой: после переименования `/me` по токену показывал прежний логин, а
@@ -287,7 +291,7 @@ pub async fn user_logins(
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?;
     let events = cx.logins.list_login_events(&target.username, 100).await?;
-    let geo = cx.platform.require::<crate::geoip::GeoIp>();
+    let geo = cx.platform.get::<crate::geoip::GeoIp>();
     Ok(Json(
         events
             .into_iter()
@@ -297,7 +301,7 @@ pub async fn user_logins(
                     .ip
                     .as_deref()
                     .and_then(|s| s.parse().ok())
-                    .and_then(|ip| geo.lookup(ip));
+                    .and_then(|ip| geo.as_ref()?.lookup(ip));
                 view
             })
             .collect(),
@@ -324,9 +328,6 @@ pub async fn reset_user_totp(
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?;
     cx.totp_repo.delete_user_totp(&target.username).await?;
-    cx.platform
-        .require::<crate::jwt::JwtSession>()
-        .revoke_user(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -344,24 +345,13 @@ pub async fn set_password(
     Json(req): Json<SetPasswordRequest>,
 ) -> ApiResult<StatusCode> {
     require_admin(&user)?;
-    if let Some(policy) = cx.platform.get::<crate::PasswordPolicy>() {
-        let storage = cx.platform.require::<svod_kernel::storage::Storage>();
-        let pool = storage
-            .pool()
-            .ok_or_else(|| AppError::NotConfigured("Требуется PostgreSQL".into()))?;
-        policy.change(pool, id, None, req.password).await?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    check_password(&req.password)?;
-    let hash = password_auth::generate_hash(&req.password);
-    if cx.users.set_local_user_password(id, hash).await? {
-        cx.platform
-            .require::<crate::jwt::JwtSession>()
-            .revoke_user(id);
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(AppError::NotFound)
-    }
+    let policy = cx.platform.require::<crate::PasswordPolicy>();
+    let storage = cx.platform.require::<svod_kernel::storage::Storage>();
+    let pool = storage
+        .pool()
+        .ok_or_else(|| AppError::NotConfigured("Требуется PostgreSQL".into()))?;
+    policy.change(pool, id, None, req.password).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -391,9 +381,6 @@ pub async fn delete_user(
         ));
     }
     if cx.users.delete_local_user(id).await? {
-        cx.platform
-            .require::<crate::jwt::JwtSession>()
-            .revoke_user(id);
         if let Some(u) = target {
             notify_user_changed(&cx, &u.username, &user);
         }
@@ -649,8 +636,6 @@ mod tests {
         assert_eq!(valid_role(Some(&model), "Admin")?, "admin");
         assert!(valid_role(Some(&model), "guest").is_err()); // гость не назначается
         assert!(valid_role(Some(&model), "whatever").is_err());
-        assert!(check_password("1234567").is_err());
-        assert!(check_password("12345678").is_ok());
         let mut model = model;
         model.roles[2].id = "dept.Operator";
         model.roles[2].caps = &[svod_kernel::authz::caps::ADMIN];
