@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn объекты_токена_помнятся_только_за_ним() {
+    async fn object_ownership_is_scoped_to_the_token() {
         let repo = MemAuth::default();
         let a = repo
             .create_api_token(new_token("u1", "ivanov", "author"))
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn снимок_личности_едет_за_учёткой() {
+    async fn token_owner_snapshot_tracks_account_changes() {
         let repo = MemAuth::default();
         repo.create_api_token(new_token("uid-1", "badlord", "admin"))
             .await
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn отметка_использования_проставляется() {
+    async fn touching_token_updates_last_used_at() {
         let repo = MemAuth::default();
         let t = repo
             .create_api_token(new_token("uid-1", "badlord", "admin"))

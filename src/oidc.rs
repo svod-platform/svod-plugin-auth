@@ -644,10 +644,10 @@ async fn validate_id_token(
 const АДРЕСАТ: &str = "OIDC_BEARER_AUDIENCE";
 
 fn bearer_audience() -> Vec<String> {
-    разобрать_адресатов(svod_kernel::config::str_var(АДРЕСАТ).as_deref())
+    parse_audiences(svod_kernel::config::str_var(АДРЕСАТ).as_deref())
 }
 
-fn разобрать_адресатов(v: Option<&str>) -> Vec<String> {
+fn parse_audiences(v: Option<&str>) -> Vec<String> {
     v.unwrap_or_default()
         .split(',')
         .map(str::trim)
@@ -791,7 +791,7 @@ mod bearer_tests {
     use crate::pg::MemAuth;
     use crate::store::{LocalUserNew, UserRepo};
 
-    async fn хранилище(username: &str, role: &str, active: bool) -> MemAuth {
+    async fn test_store_with_user(username: &str, role: &str, active: bool) -> MemAuth {
         let m = MemAuth::default();
         let u = m
             .create_local_user(LocalUserNew {
@@ -822,7 +822,7 @@ mod bearer_tests {
     /// Алгоритм задаём мы, а не токен. Иначе подделыватель объявит `alg: none`
     /// либо HS256, где «ключом» станет публичный ключ, известный всем.
     #[test]
-    fn алгоритм_и_издатель_заданы_нами() {
+    fn validation_pins_algorithm_and_issuer() {
         let v = validation("https://auth.example/realms/x", &[]);
         assert!(v.algorithms.contains(&Algorithm::RS256));
         assert_eq!(v.algorithms.len(), 1, "ровно один алгоритм, без выбора");
@@ -831,11 +831,11 @@ mod bearer_tests {
     }
 
     #[test]
-    fn адресаты_из_настройки() {
-        assert!(разобрать_адресатов(None).is_empty());
-        assert!(разобрать_адресатов(Some(" , ")).is_empty());
+    fn parses_configured_audiences() {
+        assert!(parse_audiences(None).is_empty());
+        assert!(parse_audiences(Some(" , ")).is_empty());
         assert_eq!(
-            разобрать_адресатов(Some("https://mcp.example/mcp, other")),
+            parse_audiences(Some("https://mcp.example/mcp, other")),
             vec!["https://mcp.example/mcp".to_string(), "other".to_string()]
         );
     }
@@ -848,7 +848,7 @@ mod bearer_tests {
     const МОДУЛЬ: &str = include_str!("../testdata/rsa_n.txt");
     const ИЗДАТЕЛЬ: &str = "https://auth.example/realms/x";
 
-    fn токен(aud: serde_json::Value) -> String {
+    fn test_token(aud: serde_json::Value) -> String {
         let claims = serde_json::json!({
             "iss": ИЗДАТЕЛЬ,
             "exp": chrono_like_exp(),
@@ -871,7 +871,7 @@ mod bearer_tests {
             + 600
     }
 
-    fn пропустит(t: &str, адресаты: &[&str]) -> bool {
+    fn accepts_token(t: &str, адресаты: &[&str]) -> bool {
         let адресаты: Vec<String> = адресаты.iter().map(|s| s.to_string()).collect();
         decode::<AccessClaims>(
             t,
@@ -882,27 +882,27 @@ mod bearer_tests {
     }
 
     #[test]
-    fn токен_чужого_приложения_не_проходит_когда_адресат_задан() {
+    fn configured_audience_rejects_tokens_for_other_apps() {
         let мой = "https://mcp.example/mcp";
-        assert!(пропустит(
-            &токен(serde_json::json!(["account", мой])),
+        assert!(accepts_token(
+            &test_token(serde_json::json!(["account", мой])),
             &[мой]
         ));
-        assert!(пропустит(&токен(serde_json::json!(мой)), &[мой]));
-        assert!(!пропустит(
-            &токен(serde_json::json!("account")),
+        assert!(accepts_token(&test_token(serde_json::json!(мой)), &[мой]));
+        assert!(!accepts_token(
+            &test_token(serde_json::json!("account")),
             &[мой]
         ));
-        assert!(!пропустит(
-            &токен(serde_json::json!(["account", "grafana"])),
+        assert!(!accepts_token(
+            &test_token(serde_json::json!(["account", "grafana"])),
             &[мой]
         ));
     }
 
     #[test]
-    fn без_настройки_адресат_не_важен() {
-        assert!(пропустит(
-            &токен(serde_json::json!("account")),
+    fn unconfigured_audience_accepts_any_recipient() {
+        assert!(accepts_token(
+            &test_token(serde_json::json!("account")),
             &[]
         ));
     }
@@ -910,14 +910,14 @@ mod bearer_tests {
     /// Главное ограничение: пускаем только своих. Провайдер может выдать токен
     /// кому угодно из своего каталога — у нас работают девять человек.
     #[tokio::test]
-    async fn чужого_человека_не_пускаем() {
-        let m = хранилище("badlord", "admin", true).await;
+    async fn unknown_user_is_denied() {
+        let m = test_store_with_user("badlord", "admin", true).await;
         assert!(identity_of(&m, "посторонний", None).await.is_none());
     }
 
     #[tokio::test]
-    async fn своего_пускаем_с_его_ролью() {
-        let m = хранилище("h.salekh", "manager", true).await;
+    async fn known_user_keeps_local_role() {
+        let m = test_store_with_user("h.salekh", "manager", true).await;
         let u = identity_of(&m, "h.salekh", None)
             .await
             .expect("должен пройти");
@@ -931,8 +931,8 @@ mod bearer_tests {
 
     /// Отключённая учётка не должна жить до истечения чужого токена.
     #[tokio::test]
-    async fn отключённая_учётка_не_пускается() {
-        let m = хранилище("уволенный", "employee", false).await;
+    async fn disabled_account_is_denied() {
+        let m = test_store_with_user("уволенный", "employee", false).await;
         assert!(identity_of(&m, "уволенный", None).await.is_none());
     }
 }
