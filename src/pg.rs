@@ -1131,7 +1131,7 @@ impl UserRepo for MemAuth {
         Ok(self
             .local_users
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .map(|(u, _)| u.clone())
             .find(|u| u.id == id))
@@ -1141,7 +1141,7 @@ impl UserRepo for MemAuth {
         let mut v: Vec<LocalUser> = self
             .local_users
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .map(|(u, _)| u.clone())
             .collect();
@@ -1150,7 +1150,7 @@ impl UserRepo for MemAuth {
     }
 
     async fn find_local_user_auth(&self, login: &str) -> ApiResult<Option<LocalUserAuth>> {
-        let g = self.local_users.read().unwrap();
+        let g = self.local_users.read().map_err(internal)?;
         let login_lc = login.trim().to_lowercase();
         // ЕЛК-пользователи (source=oidc, без пароля) по паролю не входят.
         // Сначала точный логин, затем почта (без учёта регистра).
@@ -1183,14 +1183,14 @@ impl UserRepo for MemAuth {
         Ok(self
             .local_users
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .find(|(u, _)| u.username == username)
             .and_then(|(u, _)| u.email.clone()))
     }
 
     async fn create_local_user(&self, u: LocalUserNew) -> ApiResult<LocalUser> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         if g.iter().any(|(e, _)| e.username == u.username) {
             return Err(AppError::Conflict(
                 "Пользователь с таким логином уже существует".into(),
@@ -1219,7 +1219,7 @@ impl UserRepo for MemAuth {
         name: &str,
         email: Option<&str>,
     ) -> ApiResult<(LocalUser, Option<String>)> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.username == username) {
             u.name = name.to_string();
             u.email = email.map(str::to_string);
@@ -1240,7 +1240,7 @@ impl UserRepo for MemAuth {
         // и ещё не применена) и одноразово её гасим; иначе роль по умолчанию.
         let role = {
             let now = Timestamp::now();
-            let mut grants = self.oidc_grants.write().unwrap();
+            let mut grants = self.oidc_grants.write().map_err(internal)?;
             match grants
                 .iter_mut()
                 .find(|gr| gr.username == username && gr.applied_at.is_none())
@@ -1278,7 +1278,7 @@ impl UserRepo for MemAuth {
         role: String,
         active: bool,
     ) -> ApiResult<Option<LocalUser>> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
             u.username = username;
             u.name = name;
@@ -1291,7 +1291,7 @@ impl UserRepo for MemAuth {
     }
 
     async fn set_local_user_password(&self, id: Uuid, password_hash: String) -> ApiResult<bool> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         if let Some((_, hash)) = g.iter_mut().find(|(u, _)| u.id == id) {
             *hash = password_hash;
             return Ok(true);
@@ -1300,7 +1300,7 @@ impl UserRepo for MemAuth {
     }
 
     async fn set_local_user_avatar(&self, id: Uuid, avatar_url: Option<String>) -> ApiResult<bool> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
             u.avatar_url = avatar_url;
             return Ok(true);
@@ -1309,7 +1309,7 @@ impl UserRepo for MemAuth {
     }
 
     async fn set_local_user_timezone(&self, id: Uuid, timezone: Option<String>) -> ApiResult<bool> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         if let Some((u, _)) = g.iter_mut().find(|(u, _)| u.id == id) {
             u.timezone = timezone;
             return Ok(true);
@@ -1318,7 +1318,7 @@ impl UserRepo for MemAuth {
     }
 
     async fn delete_local_user(&self, id: Uuid) -> ApiResult<bool> {
-        let mut g = self.local_users.write().unwrap();
+        let mut g = self.local_users.write().map_err(internal)?;
         let before = g.len();
         g.retain(|(u, _)| u.id != id);
         Ok(g.len() != before)
@@ -1328,17 +1328,20 @@ impl UserRepo for MemAuth {
 #[async_trait]
 impl LoginEventRepo for MemAuth {
     async fn log_login_event(&self, ev: LoginEventNew) -> ApiResult<()> {
-        self.login_events.write().unwrap().push(LoginEvent {
-            id: Uuid::new_v4(),
-            username: ev.username,
-            occurred_at: Timestamp::now(),
-            method: ev.method,
-            success: ev.success,
-            ip: ev.ip,
-            user_agent: ev.user_agent,
-            browser: ev.browser,
-            os: ev.os,
-        });
+        self.login_events
+            .write()
+            .map_err(internal)?
+            .push(LoginEvent {
+                id: Uuid::new_v4(),
+                username: ev.username,
+                occurred_at: Timestamp::now(),
+                method: ev.method,
+                success: ev.success,
+                ip: ev.ip,
+                user_agent: ev.user_agent,
+                browser: ev.browser,
+                os: ev.os,
+            });
         Ok(())
     }
 
@@ -1346,7 +1349,7 @@ impl LoginEventRepo for MemAuth {
         let mut v: Vec<LoginEvent> = self
             .login_events
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|e| e.username == username)
             .cloned()
@@ -1361,7 +1364,7 @@ impl LoginEventRepo for MemAuth {
         for e in self
             .login_events
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|e| e.success)
         {
@@ -1381,7 +1384,7 @@ impl LoginEventRepo for MemAuth {
         let n = self
             .login_events
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|e| e.username == username && !e.success && e.occurred_at > since)
             .count();
@@ -1395,14 +1398,14 @@ impl TotpRepo for MemAuth {
         Ok(self
             .totp
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .find(|t| t.username == username)
             .cloned())
     }
 
     async fn set_user_totp(&self, username: &str, secret: &str, enabled: bool) -> ApiResult<()> {
-        let mut g = self.totp.write().unwrap();
+        let mut g = self.totp.write().map_err(internal)?;
         match g.iter_mut().find(|t| t.username == username) {
             Some(t) => {
                 t.secret = secret.to_string();
@@ -1420,24 +1423,24 @@ impl TotpRepo for MemAuth {
     async fn delete_user_totp(&self, username: &str) -> ApiResult<()> {
         self.totp
             .write()
-            .unwrap()
+            .map_err(internal)?
             .retain(|t| t.username != username);
         self.recovery
             .write()
-            .unwrap()
+            .map_err(internal)?
             .retain(|(u, _, _)| u != username);
         Ok(())
     }
 
     async fn set_recovery_codes(&self, username: &str, hashes: Vec<String>) -> ApiResult<()> {
-        let mut g = self.recovery.write().unwrap();
+        let mut g = self.recovery.write().map_err(internal)?;
         g.retain(|(u, _, _)| u != username);
         g.extend(hashes.into_iter().map(|h| (username.to_string(), h, false)));
         Ok(())
     }
 
     async fn consume_recovery_code(&self, username: &str, code_hash: &str) -> ApiResult<bool> {
-        let mut g = self.recovery.write().unwrap();
+        let mut g = self.recovery.write().map_err(internal)?;
         if let Some(entry) = g
             .iter_mut()
             .find(|(u, h, used)| u == username && h == code_hash && !used)
@@ -1452,7 +1455,7 @@ impl TotpRepo for MemAuth {
         Ok(self
             .recovery
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|(u, _, used)| u == username && !used)
             .count() as i64)
@@ -1476,12 +1479,12 @@ impl RegistrationRepo for MemAuth {
             created_by: t.created_by,
             created_at: Timestamp::now(),
         };
-        self.reg_tokens.write().unwrap().push(rec.clone());
+        self.reg_tokens.write().map_err(internal)?.push(rec.clone());
         Ok(rec)
     }
 
     async fn list_registration_tokens(&self) -> ApiResult<Vec<RegistrationToken>> {
-        let mut v: Vec<RegistrationToken> = self.reg_tokens.read().unwrap().clone();
+        let mut v: Vec<RegistrationToken> = self.reg_tokens.read().map_err(internal)?.clone();
         v.sort_by_key(|t| std::cmp::Reverse(t.created_at));
         Ok(v)
     }
@@ -1490,7 +1493,7 @@ impl RegistrationRepo for MemAuth {
         Ok(self
             .reg_tokens
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .find(|t| t.token == token)
             .cloned())
@@ -1502,7 +1505,7 @@ impl RegistrationRepo for MemAuth {
         used_by: &str,
     ) -> ApiResult<Option<String>> {
         let now = Timestamp::now();
-        let mut g = self.reg_tokens.write().unwrap();
+        let mut g = self.reg_tokens.write().map_err(internal)?;
         if let Some(t) = g
             .iter_mut()
             .find(|t| t.token == token && t.used_at.is_none() && t.expires_at > now)
@@ -1515,7 +1518,7 @@ impl RegistrationRepo for MemAuth {
     }
 
     async fn release_registration_token(&self, token: &str) -> ApiResult<()> {
-        let mut g = self.reg_tokens.write().unwrap();
+        let mut g = self.reg_tokens.write().map_err(internal)?;
         if let Some(t) = g.iter_mut().find(|t| t.token == token) {
             t.used_at = None;
             t.used_by = None;
@@ -1524,7 +1527,7 @@ impl RegistrationRepo for MemAuth {
     }
 
     async fn delete_registration_token(&self, id: Uuid) -> ApiResult<bool> {
-        let mut g = self.reg_tokens.write().unwrap();
+        let mut g = self.reg_tokens.write().map_err(internal)?;
         let before = g.len();
         g.retain(|t| t.id != id);
         Ok(g.len() != before)
@@ -1543,18 +1546,21 @@ impl OidcGrantRepo for MemAuth {
             created_by: g.created_by,
             created_at: Timestamp::now(),
         };
-        self.oidc_grants.write().unwrap().push(rec.clone());
+        self.oidc_grants
+            .write()
+            .map_err(internal)?
+            .push(rec.clone());
         Ok(rec)
     }
 
     async fn list_oidc_role_grants(&self) -> ApiResult<Vec<OidcRoleGrant>> {
-        let mut v: Vec<OidcRoleGrant> = self.oidc_grants.read().unwrap().clone();
+        let mut v: Vec<OidcRoleGrant> = self.oidc_grants.read().map_err(internal)?.clone();
         v.sort_by_key(|g| std::cmp::Reverse(g.created_at));
         Ok(v)
     }
 
     async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool> {
-        let mut g = self.oidc_grants.write().unwrap();
+        let mut g = self.oidc_grants.write().map_err(internal)?;
         let before = g.len();
         g.retain(|x| x.id != id);
         Ok(g.len() != before)
@@ -1578,14 +1584,14 @@ impl ApiTokenRepo for MemAuth {
             last_used_at: None,
             scope: t.scope,
         };
-        self.api_tokens.write().unwrap().push(rec.clone());
+        self.api_tokens.write().map_err(internal)?.push(rec.clone());
         Ok(rec)
     }
     async fn list_api_tokens(&self, user_id: &str) -> ApiResult<Vec<ApiToken>> {
         let mut v: Vec<ApiToken> = self
             .api_tokens
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|t| t.user_id == user_id)
             .cloned()
@@ -1599,13 +1605,13 @@ impl ApiTokenRepo for MemAuth {
         Ok(self
             .api_tokens
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .find(|t| t.token_hash == hash)
             .cloned())
     }
     async fn delete_api_token(&self, id: Uuid, user_id: &str) -> ApiResult<bool> {
-        let mut g = self.api_tokens.write().unwrap();
+        let mut g = self.api_tokens.write().map_err(internal)?;
         let before = g.len();
         g.retain(|x| !(x.id == id && x.user_id == user_id));
         Ok(g.len() != before)
@@ -1618,7 +1624,7 @@ impl ApiTokenRepo for MemAuth {
         owner_name: &str,
         role: &str,
     ) -> ApiResult<u64> {
-        let mut g = self.api_tokens.write().unwrap();
+        let mut g = self.api_tokens.write().map_err(internal)?;
         let mut n = 0;
         for t in g.iter_mut().filter(|t| t.user_id == user_id) {
             t.username = username.to_string();
@@ -1633,7 +1639,7 @@ impl ApiTokenRepo for MemAuth {
         if let Some(t) = self
             .api_tokens
             .write()
-            .unwrap()
+            .map_err(internal)?
             .iter_mut()
             .find(|t| t.id == id)
         {
@@ -1645,7 +1651,7 @@ impl ApiTokenRepo for MemAuth {
     async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()> {
         self.token_objects
             .write()
-            .unwrap()
+            .map_err(internal)?
             .insert((token_id, object_id));
         Ok(())
     }
@@ -1654,7 +1660,7 @@ impl ApiTokenRepo for MemAuth {
         Ok(self
             .token_objects
             .read()
-            .unwrap()
+            .map_err(internal)?
             .contains(&(token_id, object_id)))
     }
 
@@ -1662,7 +1668,7 @@ impl ApiTokenRepo for MemAuth {
         Ok(self
             .token_objects
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|(t, _)| *t == token_id)
             .count() as u64)
@@ -1740,13 +1746,13 @@ pub fn provide(storage: &Storage, platform: &mut svod_kernel::platform::Platform
         Storage::Memory { seed_demo } => {
             let s = Arc::new(MemAuth {
                 default_role: default_role(platform),
+                local_users: RwLock::new(if *seed_demo {
+                    demo_local_users()
+                } else {
+                    Vec::new()
+                }),
                 ..MemAuth::default()
             });
-            // Демо-учётки — знание плагина входа: кнопки «войти как…» на форме
-            // входа существуют ровно потому, что здесь есть эти пользователи.
-            if *seed_demo {
-                *s.local_users.write().unwrap() = demo_local_users();
-            }
             platform.provide::<dyn UserRepo>(s.clone());
             platform.provide::<dyn LoginEventRepo>(s.clone());
             platform.provide::<dyn TotpRepo>(s.clone());

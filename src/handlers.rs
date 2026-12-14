@@ -75,6 +75,21 @@ fn demo_accounts(default_role: &str) -> Vec<Account> {
     ]
 }
 
+fn bootstrap_role(
+    model: Option<&svod_kernel::authz::RoleModel>,
+    configured: Option<&str>,
+) -> anyhow::Result<Role> {
+    let Some(id) = configured else {
+        return Ok(Role::new("admin"));
+    };
+    let id = id.trim();
+    anyhow::ensure!(
+        model.is_some_and(|m| m.assignable(id) && m.has_cap(id, svod_kernel::authz::caps::ADMIN)),
+        "BOOTSTRAP_ADMIN_ROLE must be an assignable administrator role"
+    );
+    Ok(Role::new(id))
+}
+
 /// Инициализация при старте: секрет JWT + локальные аккаунты.
 /// - `seed_demo` — добавить демо-аккаунты (dev/демо). В проде выключено.
 /// - `bootstrap_admin` — стартовый админ из env для прода без OIDC (логин, пароль).
@@ -91,6 +106,7 @@ fn demo_accounts(default_role: &str) -> Vec<Account> {
 ///   значением JWT подделывается тривиально);
 /// - `BOOTSTRAP_ADMIN_USER`/`BOOTSTRAP_ADMIN_PASSWORD` — стартовый админ для
 ///   прода без ЕЛК;
+/// - `BOOTSTRAP_ADMIN_ROLE`: ключ назначаемой роли с возможностью `admin`;
 /// - `DISABLE_LOCAL_LOGIN` — оставить только вход через ЕЛК;
 /// - `COOKIE_SECURE` — флаг `Secure` у cookie сессии (только за HTTPS).
 pub fn init_from_env(
@@ -112,14 +128,17 @@ pub fn init_from_env(
         str_var("BOOTSTRAP_ADMIN_USER"),
         secret_var("BOOTSTRAP_ADMIN_PASSWORD"),
     ) {
-        (Some(u), Some(p)) => Some((u, p)),
+        (Some(u), Some(p)) => {
+            let configured = str_var("BOOTSTRAP_ADMIN_ROLE");
+            Some((u, p, bootstrap_role(model, configured.as_deref())?))
+        }
         _ => None,
     };
     HAS_BOOTSTRAP_ADMIN.store(
         bootstrap_admin.is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
-    init(
+    init_accounts(
         install.demo_data,
         bootstrap_admin,
         !flag("DISABLE_LOCAL_LOGIN"),
@@ -153,19 +172,35 @@ pub fn init(
     cookie_secure: bool,
     default_role: &str,
 ) {
+    init_accounts(
+        seed_demo,
+        bootstrap_admin.map(|(u, p)| (u, p, Role::new("admin"))),
+        local_login_enabled,
+        cookie_secure,
+        default_role,
+    );
+}
+
+fn init_accounts(
+    seed_demo: bool,
+    bootstrap_admin: Option<(String, String, Role)>,
+    local_login_enabled: bool,
+    cookie_secure: bool,
+    default_role: &str,
+) {
     let _ = COOKIE_SECURE.set(cookie_secure);
     let mut accounts = if seed_demo {
         demo_accounts(default_role)
     } else {
         Vec::new()
     };
-    if let Some((username, password)) = bootstrap_admin {
+    if let Some((username, password, role)) = bootstrap_admin {
         tracing::info!("bootstrap admin account enabled: {username}");
         accounts.retain(|a| a.username != username); // не дублируем демо-admin
         accounts.push(Account {
             email: format!("{username}@local"),
             name: "Администратор".into(),
-            role: Role::new("admin"),
+            role,
             password_hash: password_auth::generate_hash(&password),
             username,
         });
@@ -174,6 +209,39 @@ pub fn init(
         accounts,
         local_login_enabled,
     });
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use svod_kernel::authz::{RoleDef, RoleModel, caps};
+
+    #[test]
+    fn bootstrap_accepts_custom_admin_but_not_regular_or_anonymous_roles() -> anyhow::Result<()> {
+        assert!(bootstrap_role(None, None)?.is("admin"));
+        assert!(bootstrap_role(None, Some("operator")).is_err());
+        let mut model = RoleModel {
+            roles: vec![RoleDef {
+                id: "operator",
+                label_ru: "Оператор",
+                label_en: "Operator",
+                caps: &[caps::ADMIN],
+                clearance: 1,
+            }],
+            anonymous: "visitor",
+            default: "reader",
+        };
+        assert!(bootstrap_role(Some(&model), Some("operator"))?.is("operator"));
+        assert!(bootstrap_role(Some(&model), Some("missing")).is_err());
+        assert_eq!(admin_audience(Some(&model)), ["operator"]);
+        model.anonymous = "operator";
+        assert!(bootstrap_role(Some(&model), Some("operator")).is_err());
+        assert!(admin_audience(Some(&model)).is_empty());
+        model.anonymous = "visitor";
+        model.roles[0].caps = &[];
+        assert!(bootstrap_role(Some(&model), Some("operator")).is_err());
+        Ok(())
+    }
 }
 
 fn auth_state() -> &'static AuthState {
@@ -891,6 +959,18 @@ pub async fn register(
     }
 }
 
+fn admin_audience(model: Option<&svod_kernel::authz::RoleModel>) -> Vec<String> {
+    let Some(model) = model else {
+        return vec!["admin".into()];
+    };
+    model
+        .roles
+        .iter()
+        .filter(|r| model.assignable(r.id) && r.caps.contains(&svod_kernel::authz::caps::ADMIN))
+        .map(|r| r.id.to_string())
+        .collect()
+}
+
 /// Заявка на сброс пароля: пользователь оставляет свою почту, администраторы
 /// получают уведомление и сбрасывают пароль вручную (автосброс — позже). Ответ
 /// всегда обобщённый — не раскрываем, есть ли такой пользователь.
@@ -925,7 +1005,11 @@ pub async fn forgot_password(
             utc_rfc3339(Timestamp::now()),
         );
         ev.message = format!("Запрос на сброс пароля: {who}");
-        ev.audience_roles = vec!["admin".into()];
+        ev.audience_roles = admin_audience(
+            cx.platform
+                .get::<svod_kernel::authz::RoleModel>()
+                .as_deref(),
+        );
         svod_kernel::events::notify(&cx.platform, &ev, "").await;
         svod_kernel::events::publish(&cx.platform, ev);
         tracing::info!(

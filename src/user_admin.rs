@@ -62,13 +62,18 @@ fn view_with_login(u: LocalUser, last: Option<&LoginEvent>) -> LocalUserView {
 pub fn valid_role(model: Option<&svod_kernel::authz::RoleModel>, s: &str) -> ApiResult<String> {
     // Состав ролей объявляет проект — сверяем с ЕГО моделью, а не с перечислением.
     // Модель приходит из реестра служб приложения (раньше — из глобала).
-    // Регистр не важен (как и раньше при разборе перечисления).
-    let key = s.trim().to_lowercase();
-    if model.is_some_and(|m| m.assignable(&key)) {
-        Ok(key)
-    } else {
-        Err(AppError::BadRequest("Недопустимая роль".into()))
-    }
+    let invalid = || AppError::BadRequest("Недопустимая роль".into());
+    let model = model.ok_or_else(invalid)?;
+    let id = s.trim();
+    // Сохраняем точный ключ продукта и прежний ввод «Admin» для роли «admin».
+    let role = model.role(id).or_else(|| model.role(&id.to_lowercase()));
+    role.filter(|r| model.assignable(r.id))
+        .map(|r| r.id.to_string())
+        .ok_or_else(invalid)
+}
+
+fn keeps_admin(model: Option<&svod_kernel::authz::RoleModel>, role: &str, active: bool) -> bool {
+    active && model.is_some_and(|m| m.has_cap(role, svod_kernel::authz::caps::ADMIN))
 }
 
 /// Минимальные требования к паролю.
@@ -183,7 +188,7 @@ pub async fn update_user(
         .ok_or(AppError::NotFound)?
         .clone();
     // Защита от самоблокировки: нельзя снять с себя админа или деактивировать себя.
-    if target.username == user.sub && (!req.active || role != "admin") {
+    if target.username == user.sub && !keeps_admin(user.model.as_deref(), &role, req.active) {
         return Err(AppError::BadRequest(
             "Нельзя снять роль администратора или деактивировать собственную учётную запись".into(),
         ));
@@ -569,7 +574,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validation() {
+    fn validation() -> ApiResult<()> {
         // Состав ролей объявляет проект — тест плагина заводит свой минимальный.
         use svod_kernel::authz::{RoleDef, RoleModel};
         let model = RoleModel {
@@ -606,14 +611,24 @@ mod tests {
             anonymous: "guest",
             default: "reader",
         };
-        assert_eq!(norm_username(" E.Sokolova ").unwrap(), "e.sokolova");
+        assert_eq!(norm_username(" E.Sokolova ")?, "e.sokolova");
         assert!(norm_username("bad user!").is_err());
         assert!(norm_username("").is_err());
-        assert_eq!(valid_role(Some(&model), "author").unwrap(), "author");
-        assert_eq!(valid_role(Some(&model), "Admin").unwrap(), "admin");
+        assert_eq!(valid_role(Some(&model), "author")?, "author");
+        assert_eq!(valid_role(Some(&model), "Admin")?, "admin");
         assert!(valid_role(Some(&model), "guest").is_err()); // гость не назначается
         assert!(valid_role(Some(&model), "whatever").is_err());
         assert!(check_password("1234567").is_err());
         assert!(check_password("12345678").is_ok());
+        let mut model = model;
+        model.roles[2].id = "dept.Operator";
+        model.roles[2].caps = &[svod_kernel::authz::caps::ADMIN];
+        let id = valid_role(Some(&model), " dept.Operator ")?;
+        assert_eq!(id, "dept.Operator");
+        assert!(keeps_admin(Some(&model), &id, true));
+        assert!(!keeps_admin(Some(&model), &id, false));
+        assert!(!keeps_admin(Some(&model), "admin", true));
+        assert!(!keeps_admin(None, "admin", true));
+        Ok(())
     }
 }

@@ -9,6 +9,7 @@
 //! хендлер каталога и любого другого плагина, поэтому она обязана работать
 //! независимо от включённости этого плагина: выключение «способов войти» не должно
 //! ронять уже выданные сессии и всё приложение.
+mod accounts;
 pub mod api_token;
 pub mod dto;
 pub mod handlers;
@@ -158,7 +159,7 @@ impl Plugin for AuthPlugin {
             platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
         )?;
         platform.provide::<dyn svod_kernel::session::Session>(std::sync::Arc::new(session));
-        pg::provide(&storage, platform);
+        accounts::provide(&storage, platform, directory_entries);
         // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
         // `Authorization: Bearer mytask_…`, когда есть эта служба.
         platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
@@ -167,20 +168,11 @@ impl Plugin for AuthPlugin {
                 users: platform.require::<dyn store::UserRepo>(),
             },
         ));
-        // Справочник людей платформы закрывает плагин учёток: встроенные
-        // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
-        // реестр рядом со своими портами — раньше он лежал в глобальном
-        // провайдере, и второе приложение перетирало справочник первого.
         // Резолвер Bearer-токенов провайдера входа: под ним в API ходят внешние
         // клиенты OAuth (ChatGPT и подобные) — каждый под своей учёткой, а не
         // под общим API-токеном администратора.
         platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(std::sync::Arc::new(
             oidc::BearerResolver {
-                users: platform.require::<dyn store::UserRepo>(),
-            },
-        ));
-        platform.provide::<dyn svod_kernel::directory::Directory>(std::sync::Arc::new(
-            AccountsDirectory {
                 users: platform.require::<dyn store::UserRepo>(),
             },
         ));
@@ -308,38 +300,5 @@ impl AuthPlugin {
         tokio::spawn(async move {
             oidc::init(cfg, secret, auto).await;
         });
-    }
-}
-
-/// Справочник людей поверх учётных записей: встроенные аккаунты ∪ активные
-/// локальные пользователи.
-struct AccountsDirectory {
-    users: std::sync::Arc<dyn store::UserRepo>,
-}
-
-#[async_trait::async_trait]
-impl svod_kernel::directory::Directory for AccountsDirectory {
-    async fn entries(&self) -> Vec<svod_kernel::directory::DirectoryEntry> {
-        use svod_kernel::directory::DirectoryEntry;
-        let mut out = directory_entries();
-        if let Ok(local) = self.users.list_local_users().await {
-            out.extend(
-                local
-                    .into_iter()
-                    .filter(|u| u.active)
-                    .map(|u| DirectoryEntry {
-                        // Стабильный uid локальной учётки = её id (совпадает с uid,
-                        // выданным в сессию при локальном входе).
-                        uid: u.id.to_string(),
-                        username: u.username,
-                        name: u.name,
-                        email: u.email,
-                        role: u.role,
-                        avatar_url: u.avatar_url,
-                        timezone: u.timezone,
-                    }),
-            );
-        }
-        out
     }
 }
