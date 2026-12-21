@@ -10,12 +10,9 @@ exclude = ["testdata"]
 # Плагин «Аутентификация» — СПОСОБЫ получить сессию и управление учётками:
 # локальный вход, ЕЛК/OIDC, двухфакторность (TOTP), токены регистрации,
 # восстановление пароля, журнал входов, админка пользователей, мастер настройки.
-#
-# ВАЖНО: сама ПРОВЕРКА сессии (экстрактор `CurrentUser`, разбор JWT-cookie)
-# остаётся в ЯДРЕ — её дёргает каждый хендлер каталога и любого другого плагина,
-# и она обязана работать независимо от того, включён этот плагин или нет.
 [dependencies]
-svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
+maxminddb = "0.34"
 # Оповещение админов о заявке на регистрацию — тип и порт уведомлений.
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
@@ -34,6 +31,9 @@ reqwest = { version = "0.13", default-features = false, features = [
 # Встроенные корни Mozilla: reqwest 0.13.2+ убрал фичу webpki-roots, отдаём их сами.
 webpki-root-certs = "1"
 password-auth = "1"
+argon2 = "0.5"
+hmac = "0.13"
+time = "0.3"
 anyhow = "1"
 jsonwebtoken = { version = "11", default-features = false, features = [
 	"aws_lc_rs",

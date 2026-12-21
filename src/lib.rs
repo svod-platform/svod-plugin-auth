@@ -1,29 +1,27 @@
-//! Плагин «Аутентификация» — способы получить сессию и управление учётками (фаза 5).
-//!
-//! Вносит: локальный вход и двухфакторность (TOTP), ЕЛК/OIDC, токены регистрации
-//! и восстановление пароля, журнал входов, админку пользователей и выдачи ролей,
-//! мастер первичной настройки.
-//!
-//! **Что НЕ здесь и почему.** Проверка сессии — экстрактор `CurrentUser` и разбор
-//! JWT-cookie — живёт в ЯДРЕ (`svod_kernel::session`). Её дёргает каждый
-//! хендлер каталога и любого другого плагина, поэтому она обязана работать
-//! независимо от включённости этого плагина: выключение «способов войти» не должно
-//! ронять уже выданные сессии и всё приложение.
+//! Учётные записи и сессии PostgreSQL. Способы входа выбирает продукт.
+mod accounts;
 pub mod api_token;
+mod attempts;
 pub mod dto;
+pub mod geoip;
+pub use geoip::GeoIpPlugin;
 pub mod handlers;
-mod jwt;
 mod oauth;
 pub mod oidc;
 pub mod openapi;
+mod password;
+pub use password::PasswordPolicy;
 pub mod pg;
+mod providers;
+pub use providers::{ApiTokenPlugin, OAuthPlugin, OidcPlugin, PasswordPlugin, TotpPlugin};
 mod schema_sql;
+pub mod sessions;
 pub mod setup;
 pub mod store;
 pub mod totp;
 pub mod user_admin;
 
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use svod_kernel::platform::Port;
 
 use svod_kernel::AppState;
@@ -51,9 +49,6 @@ pub struct AuthCtx {
     pub api_tokens: Arc<dyn ApiTokenRepo>,
     /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
     pub settings: Arc<dyn SettingsRepo>,
-    /// Механизм сессии приложения: подпись cookie и промежуточного pre-2FA
-    /// токена. Служба, а не глобал: два приложения с разными секретами делили
-    /// первый, и сессия одного проходила в другом.
     pub session: Arc<dyn svod_kernel::session::Session>,
     /// Состояние приложения: вход обращается к швам платформы (перенос
     /// авторства при смене логина, наличие объектов для экрана настройки) —
@@ -77,14 +72,33 @@ impl FromRef<AppState> for AuthCtx {
     }
 }
 
-pub use handlers::{
-    client_meta, cookie_secure, directory, directory_entries, email_of, init, local_login_enabled,
-    session_cookie,
-};
+pub use handlers::local_login_enabled;
 pub use oidc::OidcConfig;
 
 /// Плагин аутентификации и учётных записей.
-pub struct AuthPlugin;
+pub struct AuthPlugin {
+    _private: (),
+}
+
+const CORE_PORTS: &[&str] = &[
+    <dyn svod_kernel::session::Session>::NAME,
+    <dyn svod_kernel::session::SessionLayer>::NAME,
+    <dyn svod_kernel::directory::Directory>::NAME,
+    <dyn store::UserRepo>::NAME,
+    <dyn store::LoginEventRepo>::NAME,
+    <dyn store::TotpRepo>::NAME,
+    <dyn store::RegistrationRepo>::NAME,
+    <dyn store::OidcGrantRepo>::NAME,
+    <dyn store::ApiTokenRepo>::NAME,
+    geoip::TrustedProxies::NAME,
+    sessions::Sessions::NAME,
+];
+
+impl AuthPlugin {
+    pub const fn core() -> Self {
+        Self { _private: () }
+    }
+}
 
 #[async_trait::async_trait]
 impl Plugin for AuthPlugin {
@@ -101,165 +115,92 @@ impl Plugin for AuthPlugin {
             default_enabled: true,
             requires: &[
                 Storage::NAME,
-                <dyn store::UserRepo as Port>::NAME,
-                <dyn store::LoginEventRepo as Port>::NAME,
-                <dyn store::TotpRepo as Port>::NAME,
-                <dyn store::RegistrationRepo as Port>::NAME,
-                <dyn store::OidcGrantRepo as Port>::NAME,
                 <dyn svod_kernel::domain::repository::SettingsRepo as Port>::NAME,
             ],
-            provides: &[],
+            provides: CORE_PORTS,
             features: &[],
         }
     }
 
+    fn wire(&self, state: &AppState) {
+        user_admin::USER_CREATED.declare(state, || {
+            serde_json::json!({
+                "type": "object", "required": ["uid"], "additionalProperties": false,
+                "properties": {"uid": {"type": "string", "format": "uuid"}}
+            })
+        });
+    }
+
     fn configure(&self, platform: &AppState, settings: &svod_kernel::domain::settings::Settings) {
-        self.apply(settings);
-        // Состояние первичной настройки (экран First Setup) собирает сам вход:
-        // это его экран. Раньше десять флагов для него заполняла оболочка —
-        // то есть знала и про силу секрета, и про наличие ЕЛК, и про MDM.
         let i = platform.install();
-        let admin_access =
-            settings.oidc_configured() || crate::handlers::has_bootstrap_admin() || i.demo_data;
+        let oidc = platform.get::<OidcPlugin>().is_some() && settings.oidc_configured();
+        let local_login =
+            platform.get::<providers::PasswordLogin>().is_some() && handlers::local_login_enabled();
         crate::setup::init(crate::setup::SetupFlags {
             database: i.database,
-            strong_auth_secret: crate::handlers::strong_secret(
-                platform
-                    .get::<dyn svod_kernel::session::Session>()
-                    .as_deref(),
-            ),
-            oidc: settings.oidc_configured(),
+            strong_auth_secret: !platform
+                .require::<dyn svod_kernel::session::Session>()
+                .is_dev_secret("dev-insecure-secret-change-me"),
+            oidc,
             demo_data: i.demo_data,
             cors_locked: i.cors_locked,
             prod_mode: i.prod_mode,
-            admin_access,
+            admin_access: oidc,
             mdm: settings.mdm_configured(),
             esb: settings.esb_configured(),
-            local_login: crate::handlers::local_login_enabled(),
+            local_login,
         });
-        if !crate::handlers::local_login_enabled() && !settings.oidc_configured() {
-            tracing::warn!("DISABLE_LOCAL_LOGIN set but OIDC is off — no login method available!");
+        if !local_login && !oidc {
+            tracing::warn!("No interactive login method is configured");
         }
     }
 
-    /// Свои таблицы учёток — свои реализации портов.
-    /// Свои переменные окружения плагин читает сам (секрет сессий, стартовый
-    /// админ, режимы входа) — вместе со своими таблицами.
     async fn provide_ports(
         &self,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
         let storage = platform.require::<Storage>();
-        // Механизм сессии — служба приложения: секрет читает плагин входа (он
-        // владеет входом), а разбирает cookie ядро. Раньше секрет лежал в
-        // глобальном `OnceLock`, общем на процесс.
-        let session = crate::handlers::init_from_env(
-            platform.install(),
-            platform.get::<svod_kernel::authz::RoleModel>().as_deref(),
-        )?;
-        platform.provide::<dyn svod_kernel::session::Session>(std::sync::Arc::new(session));
-        pg::provide(&storage, platform);
-        // Резолвер API-токенов для ядра: экстрактор `CurrentUser` принимает
-        // `Authorization: Bearer mytask_…`, когда есть эта служба.
-        platform.provide::<dyn svod_kernel::session::ApiTokenResolver>(std::sync::Arc::new(
-            api_token::TokenResolver {
-                repo: platform.require::<dyn store::ApiTokenRepo>(),
-                users: platform.require::<dyn store::UserRepo>(),
-            },
+        platform.provide(Arc::new(geoip::TrustedProxies::from_env()?));
+        platform.provide::<dyn svod_kernel::session::Session>(Arc::new(
+            sessions::SessionSecret::from_env()?,
         ));
-        // Справочник людей платформы закрывает плагин учёток: встроенные
-        // аккаунты ∪ активные локальные пользователи из БД. Источник кладём в
-        // реестр рядом со своими портами — раньше он лежал в глобальном
-        // провайдере, и второе приложение перетирало справочник первого.
-        // Резолвер Bearer-токенов провайдера входа: под ним в API ходят внешние
-        // клиенты OAuth (ChatGPT и подобные) — каждый под своей учёткой, а не
-        // под общим API-токеном администратора.
-        platform.provide::<dyn svod_kernel::session::OidcTokenResolver>(std::sync::Arc::new(
-            oidc::BearerResolver {
-                users: platform.require::<dyn store::UserRepo>(),
-            },
-        ));
-        platform.provide::<dyn svod_kernel::directory::Directory>(std::sync::Arc::new(
-            AccountsDirectory {
-                users: platform.require::<dyn store::UserRepo>(),
-            },
-        ));
+        accounts::provide(&storage, platform);
+        sessions::install(platform, &storage)?;
 
         Ok(())
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
-        Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
+        use utoipa::OpenApi;
+        let mut doc = openapi::CoreApi::openapi();
+        doc.merge(sessions::ManagedApi::openapi());
+        Some(doc)
     }
 
     /// Свои таблицы плагин привозит с собой.
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
-        schema_sql::MIGRATIONS
+        &schema_sql::MANAGED
     }
 
     fn routes(&self) -> axum::Router<AppState> {
         axum::Router::new()
-            .route("/auth/login", post(handlers::login))
-            .route("/auth/login/totp", post(handlers::login_totp))
-            .route("/auth/totp/status", get(handlers::totp_status))
-            .route("/auth/totp/setup", post(handlers::totp_setup))
-            .route("/auth/totp/enable", post(handlers::totp_enable))
-            .route("/auth/totp/disable", post(handlers::totp_disable))
-            .route("/auth/forgot-password", post(handlers::forgot_password))
-            .route("/auth/logout", post(handlers::logout))
-            .route(
-                "/auth/register/{token}",
-                get(handlers::register_info).post(handlers::register),
-            )
-            .route("/auth/providers", get(oidc::providers))
-            .route("/auth/oidc/login", get(oidc::login))
-            .route("/auth/oidc/callback", get(oidc::callback))
-            .route("/auth/oidc/logout", get(oidc::logout))
             .route("/me", get(handlers::me))
             .route("/me/avatar", put(handlers::set_my_avatar))
             .route("/me/timezone", put(handlers::set_my_timezone))
             .route("/roles", get(handlers::roles))
             .route("/users", get(handlers::users))
             .route("/users/{username}", get(handlers::user_profile))
-            .route(
-                "/admin/users",
-                get(user_admin::list_users).post(user_admin::create_user),
-            )
+            .route("/admin/users", get(user_admin::list_users))
             .route(
                 "/admin/users/{id}",
                 axum::routing::patch(user_admin::update_user).delete(user_admin::delete_user),
             )
-            .route("/admin/users/{id}/password", post(user_admin::set_password))
             .route("/admin/users/{id}/logins", get(user_admin::user_logins))
-            .route(
-                "/admin/users/{id}/totp-reset",
-                post(user_admin::reset_user_totp),
-            )
-            .route(
-                "/admin/registration-tokens",
-                get(user_admin::list_tokens).post(user_admin::create_token),
-            )
-            .route(
-                "/admin/registration-tokens/{id}",
-                delete(user_admin::delete_token),
-            )
-            .route(
-                "/admin/oidc-role-grants",
-                get(user_admin::list_oidc_grants).post(user_admin::create_oidc_grant),
-            )
-            .route(
-                "/admin/oidc-role-grants/{id}",
-                delete(user_admin::delete_oidc_grant),
-            )
             .route("/setup/state", get(setup::state))
             .route("/setup/status", get(setup::status))
             .route("/setup/complete", post(setup::complete))
-            // API-токены (mytask_*) для агентов/интеграций.
-            .route("/tokens", get(api_token::list).post(api_token::create))
-            .route("/tokens/{id}", delete(api_token::revoke))
-            .route("/tokens/{id}/rotate", post(api_token::rotate))
-            // Вход внешнего приложения ИИ-помощника (OAuth code + PKCE).
-            .merge(oauth::routes())
+            .route("/auth/providers", get(providers::available))
+            .merge(sessions::routes())
     }
 }
 
@@ -292,54 +233,5 @@ fn or_default(v: &str, default: &str) -> String {
         default.to_string()
     } else {
         t.to_string()
-    }
-}
-
-impl AuthPlugin {
-    /// Применить настройки: пересобрать клиента ЕЛК. Секрет подписи и признак
-    /// авто-перехода приходят из окружения — они относятся к запуску, а не к
-    /// редактируемым настройкам.
-    fn apply(&self, s: &svod_kernel::domain::settings::Settings) {
-        let cfg = oidc_config(s);
-        let secret = std::env::var("AUTH_SECRET").unwrap_or_default();
-        let auto = std::env::var("DISABLE_OIDC_AUTO_REDIRECT")
-            .map(|v| !matches!(v.trim(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(true);
-        tokio::spawn(async move {
-            oidc::init(cfg, secret, auto).await;
-        });
-    }
-}
-
-/// Справочник людей поверх учётных записей: встроенные аккаунты ∪ активные
-/// локальные пользователи.
-struct AccountsDirectory {
-    users: std::sync::Arc<dyn store::UserRepo>,
-}
-
-#[async_trait::async_trait]
-impl svod_kernel::directory::Directory for AccountsDirectory {
-    async fn entries(&self) -> Vec<svod_kernel::directory::DirectoryEntry> {
-        use svod_kernel::directory::DirectoryEntry;
-        let mut out = directory_entries();
-        if let Ok(local) = self.users.list_local_users().await {
-            out.extend(
-                local
-                    .into_iter()
-                    .filter(|u| u.active)
-                    .map(|u| DirectoryEntry {
-                        // Стабильный uid локальной учётки = её id (совпадает с uid,
-                        // выданным в сессию при локальном входе).
-                        uid: u.id.to_string(),
-                        username: u.username,
-                        name: u.name,
-                        email: u.email,
-                        role: u.role,
-                        avatar_url: u.avatar_url,
-                        timezone: u.timezone,
-                    }),
-            );
-        }
-        out
     }
 }

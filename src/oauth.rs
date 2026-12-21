@@ -115,13 +115,23 @@ pub(crate) fn routes() -> Router<AppState> {
         .layer(Extension(Arc::new(Codes::default())))
 }
 
-#[derive(Deserialize)]
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(client_info, authorize, token),
+    components(schemas(AuthorizeRequest, TokenRequest))
+)]
+pub(crate) struct OAuthApi;
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ClientQuery {
     client_id: String,
     redirect_uri: String,
 }
 
 /// Для экрана согласия: как зовут приложение (и годится ли запрос вообще).
+#[utoipa::path(get,path="/api/v1/oauth/client",tag="auth",params(ClientQuery),
+    responses((status=200,body=Object),(status=400)))]
 async fn client_info(Query(q): Query<ClientQuery>) -> ApiResult<Json<serde_json::Value>> {
     let c = check(&q.client_id, &q.redirect_uri)?;
     Ok(Json(
@@ -129,7 +139,7 @@ async fn client_info(Query(q): Query<ClientQuery>) -> ApiResult<Json<serde_json:
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizeRequest {
     client_id: String,
@@ -144,6 +154,8 @@ struct AuthorizeRequest {
 
 /// Человек нажал «Разрешить». Только из сессии браузера: токен (в том числе
 /// выданный этим же входом) не может разрешать доступ сам себе.
+#[utoipa::path(post,path="/api/v1/oauth/authorize",tag="auth",request_body=AuthorizeRequest,
+    responses((status=200,body=Object),(status=400),(status=401),(status=403)))]
 async fn authorize(
     Extension(codes): Extension<Arc<Codes>>,
     headers: HeaderMap,
@@ -171,7 +183,7 @@ async fn authorize(
     );
     let now = Timestamp::now();
     {
-        let mut m = codes.0.lock().unwrap();
+        let mut m = codes.0.lock().map_err(svod_kernel::storage::internal)?;
         m.retain(|_, p| p.expires > now);
         m.insert(
             code.clone(),
@@ -215,7 +227,7 @@ fn pkce_ok(verifier: &str, challenge: &str) -> bool {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest) == challenge
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct TokenRequest {
     grant_type: String,
     code: String,
@@ -243,6 +255,9 @@ fn server_error() -> Response {
 
 /// Обмен кода на токен. Ошибка настройки срока не расходует код;
 /// обычные отказы при обмене по-прежнему расходуют его.
+#[utoipa::path(post,path="/api/v1/oauth/token",tag="auth",
+    request_body(content=TokenRequest,content_type="application/x-www-form-urlencoded"),
+    responses((status=200,body=Object),(status=400)))]
 async fn token(
     State(cx): State<AuthCtx>,
     Extension(codes): Extension<Arc<Codes>>,
@@ -264,7 +279,9 @@ async fn exchange_code(
     client: Option<&Client>,
 ) -> Response {
     let (p, c, ttl_secs, expires, now) = {
-        let mut m = codes.0.lock().unwrap();
+        let Ok(mut m) = codes.0.lock() else {
+            return server_error();
+        };
         let Entry::Occupied(entry) = m.entry(req.code) else {
             return oauth_error("invalid_grant", "код неизвестен или уже использован");
         };
@@ -322,7 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pkce_s256_по_rfc7636() {
+    fn pkce_s256_matches_rfc7636() {
         // Пример из приложения B RFC 7636.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert!(pkce_ok(
@@ -336,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn state_кодируется_и_не_ломает_адрес() {
+    fn state_is_url_encoded() {
         assert_eq!(enc("a b&c=d"), "a%20b%26c%3Dd");
     }
 
@@ -376,63 +393,58 @@ mod tests {
         }
     }
 
-    async fn response_json(response: Response) -> serde_json::Value {
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        serde_json::from_slice(&body).unwrap()
+    async fn response_json(response: Response) -> anyhow::Result<serde_json::Value> {
+        let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+        Ok(serde_json::from_slice(&body)?)
     }
 
-    #[test]
-    fn token_exchange_keeps_code_on_ttl_overflow() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let repo = crate::pg::MemAuth::default();
-                let (codes, mut client) = exchange_fixture();
+    #[tokio::test]
+    async fn token_exchange_keeps_code_on_ttl_overflow() -> anyhow::Result<()> {
+        let repo = crate::pg::MemAuth::default();
+        let (codes, mut client) = exchange_fixture();
 
-                for ttl in [
-                    "1000000000",          // Выход за диапазон Timestamp.
-                    "9223372036854775807", // Переполнение при переводе часов в секунды.
-                    "9223372036854775808", // Переполнение при чтении часов.
-                ] {
-                    client.ttl_hours = Some(ttl.into());
-                    let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
-                    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "{ttl}");
-                    assert_eq!(response_json(res).await, json!({ "error": "server_error" }));
-                }
+        for ttl in [
+            "1000000000",          // Выход за диапазон Timestamp.
+            "9223372036854775807", // Переполнение при переводе часов в секунды.
+            "9223372036854775808", // Переполнение при чтении часов.
+        ] {
+            client.ttl_hours = Some(ttl.into());
+            let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "{ttl}");
+            assert_eq!(
+                response_json(res).await?,
+                json!({ "error": "server_error" })
+            );
+        }
 
-                client.ttl_hours = None;
-                let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
-                assert_eq!(res.status(), StatusCode::OK);
-                let body = response_json(res).await;
-                assert_eq!(body["expires_in"], json!(28_800));
-                assert_eq!(body["token_type"], json!("Bearer"));
-                assert_eq!(body["scope"], json!(SCOPE_DRAFTS));
-                let secret = body["access_token"].as_str().unwrap();
-                let tokens = repo.list_api_tokens("user").await.unwrap();
-                assert_eq!(tokens.len(), 1);
-                assert_eq!(tokens[0].token_hash, hash_token(secret));
-                assert!(tokens[0].expires_at.is_some());
-            });
+        client.ttl_hours = None;
+        let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = response_json(res).await?;
+        assert_eq!(body["expires_in"], json!(28_800));
+        assert_eq!(body["token_type"], json!("Bearer"));
+        assert_eq!(body["scope"], json!(SCOPE_DRAFTS));
+        let secret = body["access_token"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("access token missing"))?;
+        let tokens = repo.list_api_tokens("user").await?;
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].token_hash, hash_token(secret));
+        assert!(tokens[0].expires_at.is_some());
+        Ok(())
     }
 
-    #[test]
-    fn token_exchange_consumes_code_on_invalid_verifier() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let repo = crate::pg::MemAuth::default();
-                let (codes, client) = exchange_fixture();
+    #[tokio::test]
+    async fn token_exchange_consumes_code_on_invalid_verifier() -> anyhow::Result<()> {
+        let repo = crate::pg::MemAuth::default();
+        let (codes, client) = exchange_fixture();
 
-                let res = exchange_code(&repo, &codes, request("другой"), Some(&client)).await;
-                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-                assert_eq!(response_json(res).await["error"], json!("invalid_grant"));
-                let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
-                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-                assert_eq!(response_json(res).await["error"], json!("invalid_grant"));
-            });
+        let res = exchange_code(&repo, &codes, request("другой"), Some(&client)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(res).await?["error"], json!("invalid_grant"));
+        let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(res).await?["error"], json!("invalid_grant"));
+        Ok(())
     }
 }

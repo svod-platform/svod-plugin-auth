@@ -95,8 +95,7 @@ pub struct ApiTokenView {
     pub expires_at: Option<Timestamp>,
     #[schema(value_type = String, format = DateTime)]
     pub created_at: Timestamp,
-    /// Унаследованный токен (перенесён из прежней системы): работает, но требует
-    /// ротации. Фронт показывает бейдж и кнопку «Ротировать».
+    /// Импортированный токен не даёт доступа. Владелец может заменить его после входа.
     pub legacy: bool,
     /// Последнее использование. По нему владелец нескольких токенов понимает,
     /// какой из них сейчас в деле: секрет в базе не хранится, сравнить не с чем.
@@ -292,13 +291,11 @@ pub async fn rotate(
 /// пишем. Для ответа на вопрос «каким токеном сейчас ходят» точности хватает.
 const TOUCH_EVERY_MIN: i64 = 5;
 
-/// Реализация ядрового порта: bearer `mytask_…` → личность из снимка токена.
+/// Bearer-токен разрешается в активную учётную запись по UUID владельца.
 pub struct TokenResolver {
     pub repo: Arc<dyn ApiTokenRepo>,
-    /// Справочник учёток: личность берём отсюда по стабильному uid.
     pub users: Arc<dyn crate::store::UserRepo>,
 }
-
 #[async_trait::async_trait]
 impl ApiTokenResolver for TokenResolver {
     async fn resolve(
@@ -312,10 +309,7 @@ impl ApiTokenResolver for TokenResolver {
             .await
             .ok()
             .flatten()?;
-        // Просроченный — не пускаем.
-        if let Some(exp) = t.expires_at
-            && exp <= Timestamp::now()
-        {
+        if t.legacy || t.expires_at.is_some_and(|exp| exp <= Timestamp::now()) {
             return None;
         }
         // Отметка использования — с загрублением до TOUCH_EVERY и в фоне: она
@@ -341,24 +335,15 @@ impl ApiTokenResolver for TokenResolver {
         // `/notifications` (ключ — логин) отдавал пустой список тому же
         // человеку. Роль тоже обновляем: понижение в правах должно доходить до
         // выданных токенов, иначе отобранный доступ живёт до отзыва токена.
-        let fresh = self
-            .users
-            .find_local_user_by_uid(&t.user_id)
-            .await
-            .ok()
-            .flatten();
-        let (sub, name, role) = match fresh {
-            Some(u) if u.active => (u.username, u.name, u.role),
-            // Учётка отключена — токен под ней больше не пускаем.
-            Some(_) => return None,
-            // Встроенные аккаунты строки в БД не имеют: остаётся снимок.
-            None => (t.username, t.owner_name, t.role),
-        };
+        let owner = self.users.find_local_user_by_uid(&t.user_id).await.ok()??;
+        if !owner.active {
+            return None;
+        }
         Some(AuthUser {
             uid: t.user_id,
-            sub,
-            name,
-            role: Role::new(role),
+            sub: owner.username,
+            name: owner.name,
+            role: Role::new(owner.role),
             model,
         })
     }
@@ -384,15 +369,15 @@ mod tests {
     }
 
     #[test]
-    fn expiry_uses_fixed_days_and_rejects_out_of_range_values() {
-        let now: Timestamp = "2026-03-08T06:59:15.123456Z".parse().unwrap();
-        let tomorrow: Timestamp = "2026-03-09T06:59:15.123456Z".parse().unwrap();
+    fn expiry_uses_fixed_days_and_rejects_out_of_range_values() -> anyhow::Result<()> {
+        let now: Timestamp = "2026-03-08T06:59:15.123456Z".parse()?;
+        let tomorrow: Timestamp = "2026-03-09T06:59:15.123456Z".parse()?;
 
         for spec in [" 1d ", "1"] {
-            assert_eq!(expires_from(Some(spec), now).unwrap(), Some(tomorrow));
+            assert_eq!(expires_from(Some(spec), now)?, Some(tomorrow));
         }
         for spec in [None, Some(" ")] {
-            assert_eq!(expires_from(spec, now).unwrap(), None);
+            assert_eq!(expires_from(spec, now)?, None);
         }
         for spec in ["0d", "-1d", "1h", "10000000d", "9223372036854775807d"] {
             assert!(matches!(
@@ -400,42 +385,61 @@ mod tests {
                 Err(AppError::BadRequest(_))
             ));
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn expired_bearer_is_rejected() {
+    async fn bearer_requires_a_live_token_and_active_owner() -> anyhow::Result<()> {
+        use crate::store::{LocalUserNew, UserRepo};
         let repo = Arc::new(MemAuth::default());
+        let user = repo
+            .create_local_user(LocalUserNew {
+                username: "ivanov".into(),
+                name: "Ivan".into(),
+                email: None,
+                role: "member".into(),
+                password_hash: String::new(),
+                created_by: "test".into(),
+            })
+            .await?;
+        let uid = user.id.to_string();
         let resolver = TokenResolver {
             repo: repo.clone(),
             users: repo.clone(),
         };
-        let mut token = new_token("uid-1", "ivanov", "author");
+        let mut token = new_token(&uid, "old-login", "old-role");
         token.token_hash = hash_token("mytask_expired");
         token.expires_at = Some(Timestamp::UNIX_EPOCH);
-        repo.create_api_token(token).await.unwrap();
-
-        let mut token = new_token("uid-1", "ivanov", "author");
+        repo.create_api_token(token).await?;
+        let mut token = new_token(&uid, "old-login", "old-role");
         token.token_hash = hash_token("mytask_permanent");
-        repo.create_api_token(token).await.unwrap();
+        repo.create_api_token(token).await?;
+        let mut token = new_token("builtin", "builtin", "admin");
+        token.token_hash = hash_token("mytask_orphaned");
+        repo.create_api_token(token).await?;
 
+        let actual = resolver
+            .resolve("mytask_permanent", None)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("active owner missing"))?;
+        assert_eq!(actual.uid, uid);
+        assert_eq!(actual.sub, "ivanov");
+        assert!(actual.role.is("member"));
         assert!(resolver.resolve("mytask_expired", None).await.is_none());
-        assert_eq!(
-            resolver
-                .resolve("mytask_permanent", None)
-                .await
-                .unwrap()
-                .uid,
-            "uid-1"
-        );
+        assert!(resolver.resolve("mytask_orphaned", None).await.is_none());
+        repo.update_local_user(user.id, user.username, user.name, None, user.role, false)
+            .await?;
+        assert!(resolver.resolve("mytask_permanent", None).await.is_none());
+        Ok(())
     }
 
     #[test]
-    fn api_token_view_preserves_json_and_openapi_timestamps() {
+    fn api_token_view_preserves_json_and_openapi_timestamps() -> anyhow::Result<()> {
         use serde_json::{json, to_value};
         use utoipa::OpenApi;
 
         let at = "2026-03-08T06:59:15.123456Z";
-        let timestamp: Timestamp = at.parse().unwrap();
+        let timestamp: Timestamp = at.parse()?;
         let mut view = ApiTokenView {
             id: Uuid::nil(),
             name: "agent".into(),
@@ -454,17 +458,19 @@ mod tests {
             "legacy": false,
             "scope": SCOPE_FULL,
         });
-        assert_eq!(to_value(&view).unwrap(), expected);
+        assert_eq!(to_value(&view)?, expected);
         view.expires_at = Some(timestamp);
         view.last_used_at = Some(timestamp);
         expected["expiresAt"] = json!(at);
         expected["lastUsedAt"] = json!(at);
-        assert_eq!(to_value(&view).unwrap(), expected);
+        assert_eq!(to_value(&view)?, expected);
 
-        let spec = to_value(crate::openapi::PluginApi::openapi()).unwrap();
+        let spec = to_value(crate::openapi::TokenApi::openapi())?;
         let schema = &spec["components"]["schemas"]["ApiTokenView"];
         let properties = &schema["properties"];
-        let required = schema["required"].as_array().unwrap();
+        let required = schema["required"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("required fields missing"))?;
         assert_eq!(properties["createdAt"]["type"], json!("string"));
         assert_eq!(properties["createdAt"]["format"], json!("date-time"));
         assert!(required.contains(&json!("createdAt")));
@@ -473,79 +479,75 @@ mod tests {
             assert_eq!(properties[name]["format"], json!("date-time"));
             assert!(!required.contains(&json!(name)));
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn объекты_токена_помнятся_только_за_ним() {
+    async fn object_ownership_is_scoped_to_the_token() -> anyhow::Result<()> {
         let repo = MemAuth::default();
         let a = repo
             .create_api_token(new_token("u1", "ivanov", "author"))
-            .await
-            .unwrap();
+            .await?;
         let b = repo
             .create_api_token(new_token("u1", "ivanov", "author"))
-            .await
-            .unwrap();
+            .await?;
         let obj = Uuid::new_v4();
-        repo.remember_token_object(a.id, obj).await.unwrap();
-        repo.remember_token_object(a.id, obj).await.unwrap(); // повтор — без ошибки
-        assert!(repo.token_owns_object(a.id, obj).await.unwrap());
+        repo.remember_token_object(a.id, obj).await?;
+        repo.remember_token_object(a.id, obj).await?; // повтор — без ошибки
+        assert!(repo.token_owns_object(a.id, obj).await?);
         assert!(
-            !repo.token_owns_object(b.id, obj).await.unwrap(),
+            !repo.token_owns_object(b.id, obj).await?,
             "чужой токен того же человека"
         );
-        assert!(!repo.token_owns_object(a.id, Uuid::new_v4()).await.unwrap());
-        repo.remember_token_object(a.id, Uuid::new_v4())
-            .await
-            .unwrap();
+        assert!(!repo.token_owns_object(a.id, Uuid::new_v4()).await?);
+        repo.remember_token_object(a.id, Uuid::new_v4()).await?;
         assert_eq!(
-            repo.count_token_objects(a.id).await.unwrap(),
+            repo.count_token_objects(a.id).await?,
             2,
             "повтор не считается дважды"
         );
-        assert_eq!(repo.count_token_objects(b.id).await.unwrap(), 0);
+        assert_eq!(repo.count_token_objects(b.id).await?, 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn снимок_личности_едет_за_учёткой() {
+    async fn token_owner_snapshot_tracks_account_changes() -> anyhow::Result<()> {
         let repo = MemAuth::default();
         repo.create_api_token(new_token("uid-1", "badlord", "admin"))
-            .await
-            .unwrap();
+            .await?;
         repo.create_api_token(new_token("uid-2", "чужой", "employee"))
-            .await
-            .unwrap();
+            .await?;
 
         let n = repo
             .refresh_api_token_owner("uid-1", "pr0tankist", "Сергей Раскутин", "manager")
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(n, 1, "тронут только токен своего владельца");
 
-        let mine = repo.list_api_tokens("uid-1").await.unwrap();
+        let mine = repo.list_api_tokens("uid-1").await?;
         assert_eq!(mine[0].username, "pr0tankist");
         assert_eq!(mine[0].owner_name, "Сергей Раскутин");
         // Роль тоже часть снимка: иначе понижённый администратор сохранял бы
         // прежние права, пока ходит токеном.
         assert_eq!(mine[0].role, "manager");
 
-        let other = repo.list_api_tokens("uid-2").await.unwrap();
+        let other = repo.list_api_tokens("uid-2").await?;
         assert_eq!(other[0].username, "чужой", "чужой токен не задет");
         assert_eq!(other[0].role, "employee");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn отметка_использования_проставляется() {
+    async fn touching_token_updates_last_used_at() -> anyhow::Result<()> {
         let repo = MemAuth::default();
         let t = repo
             .create_api_token(new_token("uid-1", "badlord", "admin"))
-            .await
-            .unwrap();
+            .await?;
         assert!(t.last_used_at.is_none(), "свежий токен ещё не использован");
 
         let at = Timestamp::now();
-        repo.touch_api_token(t.id, at).await.unwrap();
-        let after = repo.list_api_tokens("uid-1").await.unwrap();
+        repo.touch_api_token(t.id, at).await?;
+        let after = repo.list_api_tokens("uid-1").await?;
         assert_eq!(after[0].last_used_at, Some(at));
+        Ok(())
     }
 }

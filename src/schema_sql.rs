@@ -165,6 +165,29 @@ WHERE expires_at > TIMESTAMPTZ '9999-12-30 22:00:00.999999+00';",
     ),
 ];
 
+pub(crate) static MANAGED: std::sync::LazyLock<Vec<Migration>> = std::sync::LazyLock::new(|| {
+    let mut migrations = MIGRATIONS.to_vec();
+    migrations.extend([
+        Migration::new("2026-12-14-010000_auth_sessions", crate::sessions::SQL),
+        Migration::new("2026-12-14-010001_auth_passwords", crate::password::SQL),
+        Migration::new("2026-12-14-010002_auth_attempts", crate::attempts::SQL),
+        Migration::new(
+            "2026-12-15-010000_auth_rename",
+            "CREATE FUNCTION svod_auth_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE user_totp SET username=NEW.username WHERE username=OLD.username;
+    UPDATE totp_recovery_codes SET username=NEW.username WHERE username=OLD.username;
+    UPDATE user_login_events SET username=NEW.username WHERE username=OLD.username;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER svod_auth_username_changed AFTER UPDATE OF username ON local_users
+FOR EACH ROW WHEN (OLD.username IS DISTINCT FROM NEW.username)
+EXECUTE FUNCTION svod_auth_rename();",
+        ),
+    ]);
+    migrations
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,15 +203,13 @@ mod tests {
 
     #[test]
     #[ignore = "требуется изолированный PostgreSQL (SVOD_TEST_DATABASE_URL)"]
-    fn clamps_legacy_api_token_expiry_in_postgres() {
-        let url = std::env::var("SVOD_TEST_DATABASE_URL")
-            .expect("укажите SVOD_TEST_DATABASE_URL для изолированного PostgreSQL");
+    fn clamps_legacy_api_token_expiry_in_postgres() -> anyhow::Result<()> {
+        let url = std::env::var("SVOD_TEST_DATABASE_URL")?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .unwrap()
+            .build()?
             .block_on(async {
-                let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+                let mut conn = AsyncPgConnection::establish(&url).await?;
                 conn.batch_execute(
                     "SET search_path TO pg_temp;
 CREATE TEMP TABLE api_tokens (id integer PRIMARY KEY, expires_at timestamptz);
@@ -201,19 +222,17 @@ INSERT INTO api_tokens (id, expires_at) VALUES
     (6, TIMESTAMPTZ '2001-01-01 00:00:00+00'),
     (7, NULL);",
                 )
-                .await
-                .unwrap();
+                .await?;
 
                 let migration = MIGRATIONS
                     .iter()
                     .find(|m| m.version == "2026-12-14-000000_api_tokens_expiry_jiff")
-                    .unwrap();
-                conn.batch_execute(migration.sql).await.unwrap();
+                    .ok_or_else(|| anyhow::anyhow!("missing expiry migration"))?;
+                conn.batch_execute(migration.sql).await?;
 
                 let rows = diesel::sql_query("SELECT expires_at FROM api_tokens ORDER BY id")
                     .load::<Expiry>(&mut conn)
-                    .await
-                    .unwrap();
+                    .await?;
                 let max = Timestamp::MAX - SignedDuration::from_nanos(999);
                 assert_eq!(
                     rows.into_iter()
@@ -224,11 +243,12 @@ INSERT INTO api_tokens (id, expires_at) VALUES
                         Some(max),
                         Some(max),
                         Some(max),
-                        Some("2099-12-31T10:15:00.123456Z".parse().unwrap()),
-                        Some("2001-01-01T00:00:00Z".parse().unwrap()),
+                        Some("2099-12-31T10:15:00.123456Z".parse()?),
+                        Some("2001-01-01T00:00:00Z".parse()?),
                         None,
                     ],
                 );
-            });
+                Ok(())
+            })
     }
 }
