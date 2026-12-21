@@ -22,7 +22,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::{
+    Json,
     extract::Query,
+    http::{HeaderMap, header},
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
@@ -260,6 +262,16 @@ pub struct AuthProviders {
     pub local_login: bool,
     /// Авто-редирект на ЕЛК при отключённом локальном входе.
     pub oidc_auto_redirect: bool,
+    pub oidc_logout_post: bool,
+    pub credentials_change_ends_session: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csrf: Option<CsrfTransport>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct CsrfTransport {
+    pub cookie: String,
+    pub header: String,
 }
 
 fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
@@ -442,7 +454,7 @@ fn finish_login(jar: CookieJar, id_token: String, rt: &Runtime, secure: bool) ->
     (jar, Redirect::to(&rt.cfg.post_login_url)).into_response()
 }
 
-fn end_session(state: &AppState, jar: CookieJar, secure: bool) -> Response {
+fn end_session(state: &AppState, jar: CookieJar, secure: bool, headers: &HeaderMap) -> Response {
     // Полный выход: гасим и нашу сессию, и сессию ЕЛК.
     //
     // Раньше гасили только свою. Сессия ЕЛК оставалась, и следующий человек за
@@ -471,11 +483,29 @@ fn end_session(state: &AppState, jar: CookieJar, secure: bool) -> Response {
                 .same_site(SameSite::Lax)
                 .secure(secure)
                 .build();
-            (jar.add(mark), Redirect::to(&url)).into_response()
+            logout_response(jar.add(mark), &url, headers)
         }
         // ЕЛК выключен или не отдал адрес выхода — выходим только у себя.
         // Метка «только что вышли» не даёт странице входа сразу увести на ЕЛК.
-        None => (jar, Redirect::to("/login?logout=1")).into_response(),
+        None => logout_response(jar, "/login?logout=1", headers),
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogoutRedirect<'a> {
+    redirect_url: &'a str,
+}
+
+fn logout_response(jar: CookieJar, url: &str, headers: &HeaderMap) -> Response {
+    let cache = [(header::CACHE_CONTROL, "no-store")];
+    if headers
+        .get(header::ACCEPT)
+        .is_some_and(|v| v == "application/json")
+    {
+        (jar, cache, Json(LogoutRedirect { redirect_url: url })).into_response()
+    } else {
+        (jar, cache, Redirect::to(url)).into_response()
     }
 }
 
@@ -782,6 +812,36 @@ mod logout_tests {
             .query_pairs()
             .into_owned()
             .collect())
+    }
+
+    #[tokio::test]
+    async fn logout_uses_the_same_destination_and_cookies_in_both_response_modes()
+    -> anyhow::Result<()> {
+        use axum::{body::to_bytes, http::StatusCode};
+
+        let jar = CookieJar::new().add(Cookie::new("logout_marker", "done"));
+        let mut headers = HeaderMap::new();
+        let redirect = logout_response(jar.clone(), END, &headers);
+        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+        assert_eq!(redirect.headers()[header::LOCATION], END);
+
+        headers.insert(header::ACCEPT, "application/json".parse()?);
+        let json = logout_response(jar, END, &headers);
+        assert_eq!(json.status(), StatusCode::OK);
+        assert!(!json.headers().contains_key(header::LOCATION));
+        assert_eq!(json.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(redirect.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(json.headers()[header::SET_COOKIE], "logout_marker=done");
+        assert_eq!(
+            json.headers()[header::SET_COOKIE],
+            redirect.headers()[header::SET_COOKIE]
+        );
+        let body = to_bytes(json.into_body(), 4 * 1024).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({ "redirectUrl": END })
+        );
+        Ok(())
     }
 
     #[test]

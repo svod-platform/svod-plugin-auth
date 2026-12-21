@@ -68,11 +68,56 @@ fn method(
     responses((status = 200, body = oidc::AuthProviders)))]
 pub(crate) async fn available(State(state): State<AppState>) -> Json<oidc::AuthProviders> {
     let oidc = oidc::enabled(&state);
+    let csrf = state
+        .get::<dyn svod_kernel::session::SessionLayer>()
+        .and_then(|layer| {
+            let (cookie, header) = layer.csrf_transport()?;
+            Some(oidc::CsrfTransport {
+                cookie: cookie.to_owned(),
+                header: header.to_owned(),
+            })
+        });
     Json(oidc::AuthProviders {
         oidc,
         local_login: state.get::<PasswordLogin>().is_some() && handlers::local_login_enabled(),
         oidc_auto_redirect: oidc && oidc::auto_redirect_enabled(&state),
+        oidc_logout_post: true,
+        credentials_change_ends_session: true,
+        csrf,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use svod_kernel::session::SessionLayer;
+
+    struct CustomCsrf;
+
+    impl SessionLayer for CustomCsrf {
+        fn wrap(&self, app: Router, _: &AppState) -> Router {
+            app
+        }
+
+        fn csrf_transport(&self) -> Option<(&str, &str)> {
+            Some(("product_csrf", "x-product-csrf"))
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_advertise_the_installed_csrf_transport() -> anyhow::Result<()> {
+        let mut platform = Platform::new();
+        platform.provide::<dyn SessionLayer>(Arc::new(CustomCsrf));
+        let Json(providers) = available(State(Arc::new(platform))).await;
+        let json = serde_json::to_value(providers)?;
+        assert_eq!(
+            json["csrf"],
+            serde_json::json!({"cookie": "product_csrf", "header": "x-product-csrf"})
+        );
+        assert_eq!(json["oidcLogoutPost"], true);
+        assert_eq!(json["credentialsChangeEndsSession"], true);
+        Ok(())
+    }
 }
 
 pub(crate) async fn install_password(platform: &mut Platform) -> anyhow::Result<()> {

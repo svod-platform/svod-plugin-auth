@@ -118,16 +118,21 @@ pub(crate) async fn login(State(platform): State<AppState>, jar: CookieJar) -> R
 
 #[utoipa::path(post,path="/api/v1/auth/oidc/logout",tag="auth",
     description="Завершить текущую серверную сессию и выйти у провайдера OIDC.",
-    responses((status=303,description="Возврат к провайдеру или на страницу входа"),(status=403)))]
+    responses(
+        (status=200,description="Адрес перехода для Accept: application/json",body=super::LogoutRedirect<'static>),
+        (status=303,description="Возврат к провайдеру или на страницу входа"),
+        (status=403)
+    ))]
 pub(crate) async fn logout(
     State(cx): State<AuthCtx>,
     ext: Option<Extension<Current>>,
     jar: CookieJar,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let platform = cx.platform.clone();
     let secure = secure(&platform);
     let jar = sessions::logout(State(cx), ext, jar).await?;
-    Ok(super::end_session(&platform, jar, secure))
+    Ok(super::end_session(&platform, jar, secure, &headers))
 }
 
 pub(crate) fn configure(state: &AppState, settings: &svod_kernel::domain::settings::Settings) {
