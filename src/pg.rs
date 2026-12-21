@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use svod_kernel::error::{ApiResult, AppError};
@@ -134,7 +135,7 @@ struct LocalUserRow {
     role: String,
     password_hash: Option<String>,
     active: bool,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: Timestamp,
     created_by: String,
     source: String,
     avatar_url: Option<String>,
@@ -179,11 +180,11 @@ struct RegTokenRow {
     token: String,
     role: String,
     note: Option<String>,
-    expires_at: chrono::DateTime<chrono::Utc>,
-    used_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Timestamp,
+    used_at: Option<Timestamp>,
     used_by: Option<String>,
     created_by: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Insertable)]
@@ -193,7 +194,7 @@ struct RegTokenInsert {
     token: String,
     role: String,
     note: Option<String>,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: Timestamp,
     created_by: String,
 }
 
@@ -207,10 +208,10 @@ struct ApiTokenRow {
     name: String,
     role: String,
     token_hash: String,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    created_at: chrono::DateTime<chrono::Utc>,
+    expires_at: Option<Timestamp>,
+    created_at: Timestamp,
     legacy: bool,
-    last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_used_at: Option<Timestamp>,
     scope: String,
 }
 
@@ -224,7 +225,7 @@ struct ApiTokenInsert {
     name: String,
     role: String,
     token_hash: String,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<Timestamp>,
     scope: String,
 }
 
@@ -270,9 +271,9 @@ struct OidcGrantRow {
     username: String,
     role: String,
     note: Option<String>,
-    applied_at: Option<chrono::DateTime<chrono::Utc>>,
+    applied_at: Option<Timestamp>,
     created_by: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Insertable)]
@@ -306,7 +307,7 @@ impl From<OidcGrantRow> for OidcRoleGrant {
 struct LoginEventRow {
     id: Uuid,
     username: String,
-    occurred_at: chrono::DateTime<chrono::Utc>,
+    occurred_at: Timestamp,
     method: String,
     success: bool,
     ip: Option<String>,
@@ -320,7 +321,7 @@ impl LoginEventRow {
         LoginEventRow {
             id: Uuid::new_v4(),
             username: ev.username,
-            occurred_at: chrono::Utc::now(),
+            occurred_at: Timestamp::now(),
             method: ev.method,
             success: ev.success,
             ip: ev.ip,
@@ -712,7 +713,7 @@ impl LoginEventRepo for PgAuth {
 
     async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        let since = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        let since = Timestamp::now() - SignedDuration::from_mins(minutes);
         let n: i64 = user_login_events::table
             .filter(user_login_events::username.eq(username))
             .filter(user_login_events::success.eq(false))
@@ -745,7 +746,7 @@ impl TotpRepo for PgAuth {
 
     async fn set_user_totp(&self, username: &str, secret: &str, enabled: bool) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        let confirmed = enabled.then(chrono::Utc::now);
+        let confirmed = enabled.then(Timestamp::now);
         diesel::insert_into(user_totp::table)
             .values((
                 user_totp::username.eq(username),
@@ -817,7 +818,7 @@ impl TotpRepo for PgAuth {
                 .filter(totp_recovery_codes::code_hash.eq(code_hash))
                 .filter(totp_recovery_codes::used_at.is_null()),
         )
-        .set(totp_recovery_codes::used_at.eq(chrono::Utc::now()))
+        .set(totp_recovery_codes::used_at.eq(Timestamp::now()))
         .execute(&mut *conn)
         .await
         .map_err(internal)?;
@@ -913,7 +914,7 @@ impl RegistrationRepo for PgAuth {
         let mut conn = self.pool.get().await.map_err(internal)?;
         diesel::update(registration_tokens::table.filter(registration_tokens::token.eq(token)))
             .set((
-                registration_tokens::used_at.eq::<Option<chrono::DateTime<chrono::Utc>>>(None),
+                registration_tokens::used_at.eq::<Option<Timestamp>>(None),
                 registration_tokens::used_by.eq::<Option<String>>(None),
             ))
             .execute(&mut *conn)
@@ -1055,7 +1056,7 @@ impl ApiTokenRepo for PgAuth {
         Ok(n as u64)
     }
 
-    async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
+    async fn touch_api_token(&self, id: Uuid, at: Timestamp) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
         diesel::update(api_tokens::table)
             .filter(api_tokens::id.eq(id))
@@ -1202,7 +1203,7 @@ impl UserRepo for MemAuth {
             email: u.email,
             role: u.role,
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
             created_by: u.created_by,
             source: "local".into(),
             avatar_url: None,
@@ -1238,7 +1239,7 @@ impl UserRepo for MemAuth {
         // Новый пользователь из ЕЛК: применяем предназначенную роль (если задана
         // и ещё не применена) и одноразово её гасим; иначе роль по умолчанию.
         let role = {
-            let now = chrono::Utc::now();
+            let now = Timestamp::now();
             let mut grants = self.oidc_grants.write().unwrap();
             match grants
                 .iter_mut()
@@ -1258,7 +1259,7 @@ impl UserRepo for MemAuth {
             email: email.map(str::to_string),
             role,
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
             created_by: "oidc".into(),
             source: "oidc".into(),
             avatar_url: None,
@@ -1330,7 +1331,7 @@ impl LoginEventRepo for MemAuth {
         self.login_events.write().unwrap().push(LoginEvent {
             id: Uuid::new_v4(),
             username: ev.username,
-            occurred_at: chrono::Utc::now(),
+            occurred_at: Timestamp::now(),
             method: ev.method,
             success: ev.success,
             ip: ev.ip,
@@ -1376,7 +1377,7 @@ impl LoginEventRepo for MemAuth {
     }
 
     async fn recent_failed_logins(&self, username: &str, minutes: i64) -> ApiResult<i64> {
-        let since = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        let since = Timestamp::now() - SignedDuration::from_mins(minutes);
         let n = self
             .login_events
             .read()
@@ -1473,7 +1474,7 @@ impl RegistrationRepo for MemAuth {
             used_at: None,
             used_by: None,
             created_by: t.created_by,
-            created_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
         };
         self.reg_tokens.write().unwrap().push(rec.clone());
         Ok(rec)
@@ -1500,7 +1501,7 @@ impl RegistrationRepo for MemAuth {
         token: &str,
         used_by: &str,
     ) -> ApiResult<Option<String>> {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let mut g = self.reg_tokens.write().unwrap();
         if let Some(t) = g
             .iter_mut()
@@ -1540,7 +1541,7 @@ impl OidcGrantRepo for MemAuth {
             note: g.note,
             applied_at: None,
             created_by: g.created_by,
-            created_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
         };
         self.oidc_grants.write().unwrap().push(rec.clone());
         Ok(rec)
@@ -1572,7 +1573,7 @@ impl ApiTokenRepo for MemAuth {
             role: t.role,
             token_hash: t.token_hash,
             expires_at: t.expires_at,
-            created_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
             legacy: false,
             last_used_at: None,
             scope: t.scope,
@@ -1628,7 +1629,7 @@ impl ApiTokenRepo for MemAuth {
         Ok(n)
     }
 
-    async fn touch_api_token(&self, id: Uuid, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
+    async fn touch_api_token(&self, id: Uuid, at: Timestamp) -> ApiResult<()> {
         if let Some(t) = self
             .api_tokens
             .write()
@@ -1678,7 +1679,7 @@ impl ApiTokenRepo for MemAuth {
 /// (ширина юникода) и переносят в противоположные стороны — фиксируем вручную.
 #[rustfmt::skip]
 fn demo_local_users() -> Vec<(LocalUser, String)> {
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     // Почта выводится из логина ({username}@hse.ru) — так строки ниже короткие и
     // rustfmt держит их в одну строку независимо от версии.
     let mk = |username: &str, name: &str, role: &str, source: &str, active: bool, days_ago: i64| {
@@ -1690,7 +1691,7 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
                 email: Some(format!("{username}@hse.ru")),
                 role: role.into(),
                 active,
-                created_at: now - chrono::Duration::days(days_ago),
+                created_at: now - SignedDuration::from_hours(days_ago * 24),
                 created_by: "seed".into(),
                 source: source.into(),
                 avatar_url: None,

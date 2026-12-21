@@ -92,7 +92,7 @@ impl Plugin for AuthPlugin {
         PluginManifest {
             id: "auth",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: "0.3",
+            kernel: "0.4",
             name: "Аутентификация и учётные записи",
             // Зависимостей от других плагинов нет: оповещение администраторов
             // о запросе сброса пароля идёт СОБЫТИЕМ через шину, а кто и как его

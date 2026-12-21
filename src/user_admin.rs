@@ -1,17 +1,13 @@
 //! Управление локальными пользователями (admin): список, создание, изменение
 //! роли/активности, смена пароля, удаление. Дополняют вход по логину/паролю
 //! (break-glass, когда ЕЛК недоступен). username = identity (created_by).
-/// Отметка времени для событий админки (тот же формат, что в каталоге).
-fn now_str() -> String {
-    chrono::Local::now().to_rfc3339().to_string()
-}
-
 use crate::AuthCtx;
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use crate::dto::{
@@ -23,6 +19,7 @@ use crate::store::{
     LocalUser, LocalUserNew, LoginEvent, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
     RegistrationTokenNew,
 };
+use svod_kernel::datetime::{now_str, utc_rfc3339};
 use svod_kernel::domain::access::AuthUser;
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
@@ -52,10 +49,10 @@ fn view_with_login(u: LocalUser, last: Option<&LoginEvent>) -> LocalUserView {
         email: u.email,
         role: u.role,
         active: u.active,
-        created_at: u.created_at.to_rfc3339(),
+        created_at: utc_rfc3339(u.created_at),
         created_by: u.created_by,
         source: u.source,
-        last_login_at: last.map(|e| e.occurred_at.to_rfc3339()),
+        last_login_at: last.map(|e| utc_rfc3339(e.occurred_at)),
         last_login_method: last.map(|e| e.method.clone()),
         avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
     }
@@ -379,7 +376,7 @@ pub fn gen_token() -> String {
 pub fn token_view(t: RegistrationToken) -> RegistrationTokenView {
     let status = if t.used_at.is_some() {
         "used"
-    } else if t.expires_at <= chrono::Utc::now() {
+    } else if t.expires_at <= Timestamp::now() {
         "expired"
     } else {
         "active"
@@ -389,8 +386,8 @@ pub fn token_view(t: RegistrationToken) -> RegistrationTokenView {
         token: t.token,
         role: t.role,
         note: t.note,
-        expires_at: t.expires_at.to_rfc3339(),
-        created_at: t.created_at.to_rfc3339(),
+        expires_at: utc_rfc3339(t.expires_at),
+        created_at: utc_rfc3339(t.created_at),
         created_by: t.created_by,
         status: status.to_string(),
         used_by: t.used_by,
@@ -425,7 +422,7 @@ pub async fn create_token(
     require_admin(&user)?;
     let role = valid_role(user.model.as_deref(), &req.role)?;
     let days = req.expires_days.unwrap_or(7).clamp(1, 90);
-    let expires_at = chrono::Utc::now() + chrono::Duration::days(days);
+    let expires_at = Timestamp::now() + SignedDuration::from_hours(days * 24);
     let note = req
         .note
         .map(|n| n.trim().to_string())
@@ -474,8 +471,8 @@ pub fn grant_view(g: OidcRoleGrant) -> OidcRoleGrantView {
         role: g.role,
         note: g.note,
         status: status.to_string(),
-        applied_at: g.applied_at.map(|t| t.to_rfc3339()),
-        created_at: g.created_at.to_rfc3339(),
+        applied_at: g.applied_at.map(utc_rfc3339),
+        created_at: utc_rfc3339(g.created_at),
         created_by: g.created_by,
     }
 }

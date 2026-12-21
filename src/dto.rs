@@ -1,6 +1,7 @@
 //! DTO плагина аутентификации (utoipa-схемы): учётки, токены регистрации,
 //! выдача ролей ЕЛК, журнал входов, восстановление пароля.
 use serde::{Deserialize, Serialize};
+use svod_kernel::datetime::utc_rfc3339;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -166,7 +167,7 @@ pub struct SetPasswordRequest {
 impl LoginEventView {
     pub fn of(e: crate::store::LoginEvent) -> Self {
         LoginEventView {
-            occurred_at: e.occurred_at.to_rfc3339(),
+            occurred_at: utc_rfc3339(e.occurred_at),
             method: e.method,
             success: e.success,
             ip: e.ip,

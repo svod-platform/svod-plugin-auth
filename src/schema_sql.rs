@@ -4,7 +4,7 @@
 //! несамодостаточен, и новый проект на платформе вынужден был копировать чужие
 //! миграции целиком, вместе с таблицами, которые ему не нужны.
 //!
-//! **Существующие установки не трогаются.** Первая миграция помечена
+//! **Существующие таблицы не пересоздаются.** Первая миграция помечена
 //! отметкой-признаком: если таблица уже есть (её создали общие миграции), она
 //! отмечается как применённая и НЕ выполняется. В новом проекте, где таблиц
 //! нет, плагин создаёт их сам — ради этого перенос и делается.
@@ -155,4 +155,80 @@ CREATE TABLE IF NOT EXISTS api_token_objects (
     CONSTRAINT api_token_objects_pkey PRIMARY KEY (token_id, object_id)
 );",
     ),
+    // Старые сроки за пределами Jiff не читаются. Берём Timestamp::MAX,
+    // усечённый до микросекунд PostgreSQL.
+    Migration::new(
+        "2026-12-14-000000_api_tokens_expiry_jiff",
+        "UPDATE api_tokens
+SET expires_at = TIMESTAMPTZ '9999-12-30 22:00:00.999999+00'
+WHERE expires_at > TIMESTAMPTZ '9999-12-30 22:00:00.999999+00';",
+    ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diesel::sql_types::{Nullable, Timestamptz};
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+    use jiff::{SignedDuration, Timestamp};
+
+    #[derive(diesel::QueryableByName)]
+    struct Expiry {
+        #[diesel(sql_type = Nullable<Timestamptz>)]
+        expires_at: Option<Timestamp>,
+    }
+
+    #[test]
+    #[ignore = "требуется изолированный PostgreSQL (SVOD_TEST_DATABASE_URL)"]
+    fn clamps_legacy_api_token_expiry_in_postgres() {
+        let url = std::env::var("SVOD_TEST_DATABASE_URL")
+            .expect("укажите SVOD_TEST_DATABASE_URL для изолированного PostgreSQL");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+                conn.batch_execute(
+                    "SET search_path TO pg_temp;
+CREATE TEMP TABLE api_tokens (id integer PRIMARY KEY, expires_at timestamptz);
+INSERT INTO api_tokens (id, expires_at) VALUES
+    (1, TIMESTAMPTZ '9999-12-31 23:59:59+00'),
+    (2, TIMESTAMPTZ '9999-12-30 22:00:01+00'),
+    (3, 'infinity'),
+    (4, TIMESTAMPTZ '9999-12-30 22:00:00.999999+00'),
+    (5, TIMESTAMPTZ '2099-12-31 13:15:00.123456+03'),
+    (6, TIMESTAMPTZ '2001-01-01 00:00:00+00'),
+    (7, NULL);",
+                )
+                .await
+                .unwrap();
+
+                let migration = MIGRATIONS
+                    .iter()
+                    .find(|m| m.version == "2026-12-14-000000_api_tokens_expiry_jiff")
+                    .unwrap();
+                conn.batch_execute(migration.sql).await.unwrap();
+
+                let rows = diesel::sql_query("SELECT expires_at FROM api_tokens ORDER BY id")
+                    .load::<Expiry>(&mut conn)
+                    .await
+                    .unwrap();
+                let max = Timestamp::MAX - SignedDuration::from_nanos(999);
+                assert_eq!(
+                    rows.into_iter()
+                        .map(|row| row.expires_at)
+                        .collect::<Vec<_>>(),
+                    vec![
+                        Some(max),
+                        Some(max),
+                        Some(max),
+                        Some(max),
+                        Some("2099-12-31T10:15:00.123456Z".parse().unwrap()),
+                        Some("2001-01-01T00:00:00Z".parse().unwrap()),
+                        None,
+                    ],
+                );
+            });
+    }
+}

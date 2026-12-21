@@ -10,7 +10,8 @@
 //!
 //! shortcut: коды живут в памяти процесса (60 с); при нескольких репликах API
 //! или перезапуске посреди входа человеку придётся нажать «Разрешить» ещё раз.
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
+use std::num::IntErrorKind;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Extension, Form, Query, State};
@@ -19,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -29,7 +31,7 @@ use svod_kernel::session::CurrentUser;
 
 use crate::AuthCtx;
 use crate::api_token::{SCOPE_DRAFTS, hash_token};
-use crate::store::ApiTokenNew;
+use crate::store::{ApiTokenNew, ApiTokenRepo};
 
 const CODE_TTL_SECS: i64 = 60;
 
@@ -37,7 +39,27 @@ struct Client {
     id: String,
     name: String,
     redirect_uris: Vec<String>,
-    ttl_hours: i64,
+    ttl_hours: Option<String>,
+}
+
+impl Client {
+    fn token_expiry(&self, now: Timestamp) -> Option<(i64, Timestamp)> {
+        let hours = match self.ttl_hours.as_deref().map(str::parse::<i64>) {
+            Some(Ok(hours)) if hours > 0 => hours,
+            Some(Err(err))
+                if matches!(
+                    err.kind(),
+                    IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
+                ) =>
+            {
+                return None;
+            }
+            _ => 8,
+        };
+        let seconds = hours.checked_mul(3600)?;
+        let expires = now.checked_add(SignedDuration::from_secs(seconds)).ok()?;
+        Some((seconds, expires))
+    }
 }
 
 fn client() -> Option<Client> {
@@ -49,15 +71,11 @@ fn client() -> Option<Client> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let ttl_hours = svod_kernel::config::str_var("OAUTH_TOKEN_TTL_HOURS")
-        .and_then(|v| v.parse().ok())
-        .filter(|h: &i64| *h > 0)
-        .unwrap_or(8);
     Some(Client {
         id,
         name,
         redirect_uris,
-        ttl_hours,
+        ttl_hours: svod_kernel::config::str_var("OAUTH_TOKEN_TTL_HOURS"),
     })
 }
 
@@ -83,7 +101,7 @@ struct Pending {
     client_id: String,
     redirect_uri: String,
     challenge: String,
-    expires: chrono::DateTime<chrono::Utc>,
+    expires: Timestamp,
 }
 
 #[derive(Default)]
@@ -151,7 +169,7 @@ async fn authorize(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     {
         let mut m = codes.0.lock().unwrap();
         m.retain(|_, p| p.expires > now);
@@ -165,7 +183,7 @@ async fn authorize(
                 client_id: req.client_id,
                 redirect_uri: req.redirect_uri.clone(),
                 challenge: req.code_challenge,
-                expires: now + chrono::Duration::seconds(CODE_TTL_SECS),
+                expires: now + SignedDuration::from_secs(CODE_TTL_SECS),
             },
         );
     }
@@ -215,8 +233,16 @@ fn oauth_error(code: &str, desc: &str) -> Response {
         .into_response()
 }
 
-/// Обмен кода на токен. Код одноразовый: изымается до проверок, так что
-/// повтор с тем же кодом (даже после ошибки) не пройдёт.
+fn server_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "server_error" })),
+    )
+        .into_response()
+}
+
+/// Обмен кода на токен. Ошибка настройки срока не расходует код;
+/// обычные отказы при обмене по-прежнему расходуют его.
 async fn token(
     State(cx): State<AuthCtx>,
     Extension(codes): Extension<Arc<Codes>>,
@@ -228,36 +254,51 @@ async fn token(
             "поддерживается только authorization_code",
         );
     }
-    let Some(p) = codes.0.lock().unwrap().remove(&req.code) else {
-        return oauth_error("invalid_grant", "код неизвестен или уже использован");
-    };
-    if p.expires <= chrono::Utc::now()
-        || p.client_id != req.client_id
-        || p.redirect_uri != req.redirect_uri
-        || !pkce_ok(&req.code_verifier, &p.challenge)
-    {
-        return oauth_error("invalid_grant", "код просрочен или не совпадает с запросом");
-    }
-    let Some(c) = client().filter(|c| c.id == p.client_id) else {
-        return oauth_error("invalid_client", "приложение больше не зарегистрировано");
+    exchange_code(cx.api_tokens.as_ref(), &codes, req, client().as_ref()).await
+}
+
+async fn exchange_code(
+    api_tokens: &dyn ApiTokenRepo,
+    codes: &Codes,
+    req: TokenRequest,
+    client: Option<&Client>,
+) -> Response {
+    let (p, c, ttl_secs, expires, now) = {
+        let mut m = codes.0.lock().unwrap();
+        let Entry::Occupied(entry) = m.entry(req.code) else {
+            return oauth_error("invalid_grant", "код неизвестен или уже использован");
+        };
+        let p = entry.get();
+        let now = Timestamp::now();
+        if p.expires <= now
+            || p.client_id != req.client_id
+            || p.redirect_uri != req.redirect_uri
+            || !pkce_ok(&req.code_verifier, &p.challenge)
+        {
+            entry.remove();
+            return oauth_error("invalid_grant", "код просрочен или не совпадает с запросом");
+        }
+        let Some(c) = client.filter(|c| c.id == p.client_id) else {
+            entry.remove();
+            return oauth_error("invalid_client", "приложение больше не зарегистрировано");
+        };
+        let Some((ttl_secs, expires)) = c.token_expiry(now) else {
+            tracing::error!("OAUTH_TOKEN_TTL_HOURS exceeds the supported range");
+            return server_error();
+        };
+        (entry.remove(), c, ttl_secs, expires, now)
     };
     let plaintext = format!(
         "mytask_{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let expires = chrono::Utc::now() + chrono::Duration::hours(c.ttl_hours);
-    let created = cx
-        .api_tokens
+    let created = api_tokens
         .create_api_token(ApiTokenNew {
             user_id: p.user_id,
             username: p.username,
             owner_name: p.owner_name,
-            name: format!(
-                "{} (вход {})",
-                c.name,
-                chrono::Utc::now().format("%d.%m.%Y %H:%M UTC")
-            ),
+            name: format!("{} (вход {})", c.name, now.strftime("%d.%m.%Y %H:%M UTC")),
             role: p.role,
             token_hash: hash_token(&plaintext),
             expires_at: Some(expires),
@@ -268,15 +309,11 @@ async fn token(
         Ok(_) => Json(json!({
             "access_token": plaintext,
             "token_type": "Bearer",
-            "expires_in": c.ttl_hours * 3600,
+            "expires_in": ttl_secs,
             "scope": SCOPE_DRAFTS,
         }))
         .into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "server_error" })),
-        )
-            .into_response(),
+        Err(_) => server_error(),
     }
 }
 
@@ -301,5 +338,101 @@ mod tests {
     #[test]
     fn state_кодируется_и_не_ломает_адрес() {
         assert_eq!(enc("a b&c=d"), "a%20b%26c%3Dd");
+    }
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const REDIRECT: &str = "https://example.test/oauth";
+
+    fn exchange_fixture() -> (Codes, Client) {
+        let codes = Codes(Mutex::new(HashMap::from([(
+            "code".into(),
+            Pending {
+                user_id: "user".into(),
+                username: "user".into(),
+                owner_name: "User".into(),
+                role: "user".into(),
+                client_id: "app".into(),
+                redirect_uri: REDIRECT.into(),
+                challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+                expires: Timestamp::MAX,
+            },
+        )])));
+        let client = Client {
+            id: "app".into(),
+            name: "App".into(),
+            redirect_uris: vec![REDIRECT.into()],
+            ttl_hours: None,
+        };
+        (codes, client)
+    }
+
+    fn request(verifier: &str) -> TokenRequest {
+        TokenRequest {
+            grant_type: "authorization_code".into(),
+            code: "code".into(),
+            redirect_uri: REDIRECT.into(),
+            client_id: "app".into(),
+            code_verifier: verifier.into(),
+        }
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn token_exchange_keeps_code_on_ttl_overflow() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let repo = crate::pg::MemAuth::default();
+                let (codes, mut client) = exchange_fixture();
+
+                for ttl in [
+                    "1000000000",          // Выход за диапазон Timestamp.
+                    "9223372036854775807", // Переполнение при переводе часов в секунды.
+                    "9223372036854775808", // Переполнение при чтении часов.
+                ] {
+                    client.ttl_hours = Some(ttl.into());
+                    let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+                    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "{ttl}");
+                    assert_eq!(response_json(res).await, json!({ "error": "server_error" }));
+                }
+
+                client.ttl_hours = None;
+                let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+                assert_eq!(res.status(), StatusCode::OK);
+                let body = response_json(res).await;
+                assert_eq!(body["expires_in"], json!(28_800));
+                assert_eq!(body["token_type"], json!("Bearer"));
+                assert_eq!(body["scope"], json!(SCOPE_DRAFTS));
+                let secret = body["access_token"].as_str().unwrap();
+                let tokens = repo.list_api_tokens("user").await.unwrap();
+                assert_eq!(tokens.len(), 1);
+                assert_eq!(tokens[0].token_hash, hash_token(secret));
+                assert!(tokens[0].expires_at.is_some());
+            });
+    }
+
+    #[test]
+    fn token_exchange_consumes_code_on_invalid_verifier() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let repo = crate::pg::MemAuth::default();
+                let (codes, client) = exchange_fixture();
+
+                let res = exchange_code(&repo, &codes, request("другой"), Some(&client)).await;
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(response_json(res).await["error"], json!("invalid_grant"));
+                let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(response_json(res).await["error"], json!("invalid_grant"));
+            });
     }
 }
