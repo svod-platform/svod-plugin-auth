@@ -18,7 +18,8 @@ use utoipa::OpenApi;
         crate::dto::LocalUserView, crate::dto::UpdateUserRequest, crate::dto::LoginEventView,
         crate::handlers::UserInfo, crate::handlers::SessionInfo, crate::geoip::SessionLocation,
         crate::handlers::RoleInfo, crate::handlers::AvatarRequest, crate::handlers::TimeZoneRequest,
-        crate::oidc::AuthProviders, crate::setup::SetupStatus, crate::setup::SetupState,
+        crate::oidc::AuthProviders, crate::oidc::CsrfTransport,
+        crate::setup::SetupStatus, crate::setup::SetupState,
     ))
 )]
 pub(crate) struct CoreApi;
@@ -81,7 +82,10 @@ pub(crate) struct TotpApi;
         crate::user_admin::create_oidc_grant,
         crate::user_admin::delete_oidc_grant
     ),
-    components(schemas(crate::dto::OidcRoleGrantView, crate::dto::CreateOidcRoleGrantRequest))
+    components(schemas(
+        crate::dto::OidcRoleGrantView, crate::dto::CreateOidcRoleGrantRequest,
+        crate::oidc::LogoutRedirect<'static>
+    ))
 )]
 pub(crate) struct OidcApi;
 

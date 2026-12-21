@@ -107,7 +107,16 @@ fn oidc_logout_is_explicit_and_post_only() -> anyhow::Result<()> {
         .paths
         .get("/api/v1/auth/oidc/logout")
         .ok_or_else(|| anyhow::anyhow!("missing OIDC logout"))?;
-    assert!(logout.get.is_none() && logout.post.is_some());
+    assert!(logout.get.is_none());
+    let responses = &logout
+        .post
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing OIDC logout POST"))?
+        .responses
+        .responses;
+    assert!(responses.contains_key("200"));
+    assert!(responses.contains_key("303"));
+    assert!(responses.contains_key("403"));
     Ok(())
 }
 
