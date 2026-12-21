@@ -245,6 +245,11 @@ impl SessionLayer for Sessions {
         app.layer(from_fn_with_state(state.clone(), authenticate))
     }
 
+    fn csrf_transport(&self) -> Option<(&str, &str)> {
+        let p = &self.policy;
+        p.csrf.then_some((&p.csrf_cookie, p.csrf_header.as_str()))
+    }
+
     fn request_headers(&self) -> Vec<HeaderName> {
         let p = &self.policy;
         p.header
