@@ -59,6 +59,7 @@ async fn sign_in(
     issuer: &str,
     claims: &IdClaims,
     default_role: &str,
+    link_by_email: bool,
 ) -> ApiResult<Account> {
     let subject = claims
         .sub
@@ -70,6 +71,59 @@ async fn sign_in(
     }
     let username = crate::user_admin::norm_username(&claims.preferred_username)?;
     let mut db = pool.get().await.map_err(internal)?;
+    if let Some(email) = claims
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        && link_by_email
+    {
+        if claims.email_verified {
+            let existing = sql_query(
+                "WITH candidates AS (
+                SELECT id,auth_revision,username,name,role,source,active FROM local_users
+                WHERE lower(btrim(email))=lower($3) LIMIT 2
+            ), linked AS (
+                INSERT INTO auth_oidc_subjects (issuer,subject,user_id)
+                SELECT $1,$2,c.id FROM candidates c
+                WHERE c.source='oidc' AND c.active AND (SELECT count(*) FROM candidates)=1
+                  AND NOT EXISTS (SELECT FROM local_users u WHERE u.username=$4 AND u.id<>c.id)
+                ON CONFLICT DO NOTHING RETURNING user_id
+            ) SELECT c.id,c.auth_revision,c.username,c.name,c.role
+              FROM candidates c JOIN linked l ON l.user_id=c.id",
+            )
+            .bind::<Text, _>(issuer)
+            .bind::<Text, _>(subject)
+            .bind::<Text, _>(email)
+            .bind::<Text, _>(&username)
+            .get_result(&mut *db)
+            .await
+            .optional()
+            .map_err(internal)?;
+            if let Some(user) = existing {
+                return Ok(user);
+            }
+        }
+
+        // Не заводим дубликат, если адрес уже есть, но связь нельзя подтвердить.
+        #[derive(QueryableByName)]
+        struct ExistingEmail {
+            #[diesel(sql_type = diesel::sql_types::Bool)]
+            found: bool,
+        }
+        let existing = sql_query(
+            "SELECT EXISTS (
+            SELECT FROM local_users WHERE lower(btrim(email))=lower($1)
+        ) AS found",
+        )
+        .bind::<Text, _>(email)
+        .get_result::<ExistingEmail>(&mut *db)
+        .await
+        .map_err(internal)?;
+        if existing.found {
+            return Err(AppError::Unauthorized);
+        }
+    }
     // Конфликт логина или внешнего ключа отменяет и создание учётки, и расход разового назначения роли.
     sql_query("WITH granted AS (
         UPDATE oidc_role_grants SET applied_at=now() WHERE username=$3 AND applied_at IS NULL RETURNING role
@@ -98,7 +152,14 @@ pub(super) async fn complete(
 ) -> ApiResult<CookieJar> {
     let service = cx.platform.require::<Sessions>();
     let role = crate::pg::default_role(&cx.platform);
-    let user = sign_in(&service.pool, &rt.cfg.issuer, claims, &role).await?;
+    let user = sign_in(
+        &service.pool,
+        &rt.cfg.issuer,
+        claims,
+        &role,
+        svod_kernel::config::flag("SVOD_OIDC_LINK_VERIFIED_EMAIL"),
+    )
+    .await?;
     let jar = service
         .establish(jar, headers, client, user.id, "oidc", user.auth_revision)
         .await?;
@@ -189,17 +250,48 @@ mod tests {
             db.batch_execute(&format!("SET search_path TO {schema}")).await?;
             drop(db);
             let result = async {
-                let mut claims = IdClaims { sub: Some("uid".into()), preferred_username: "admin".into(), name: None, email: Some("shared@example.org".into()), nonce: None };
-                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader").await, Err(AppError::Unauthorized)));
+                let mut claims = IdClaims { sub: Some("uid".into()), preferred_username: "admin".into(), name: None, email: Some("shared@example.org".into()), email_verified: true, nonce: None };
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
                 claims.preferred_username = "operator".into();
-                let first = sign_in(&pool, "issuer", &claims, "reader").await?;
+                let first = sign_in(&pool, "issuer", &claims, "reader", false).await?;
                 assert_eq!(first.role, "member");
                 assert!(account(&pool, "other", "uid").await?.is_none());
                 claims.preferred_username = "renamed".into();
-                assert_eq!(sign_in(&pool, "issuer", &claims, "reader").await?.id, first.id);
+                assert_eq!(sign_in(&pool, "issuer", &claims, "reader", false).await?.id, first.id);
                 pool.get().await?.batch_execute("UPDATE local_users SET active=false WHERE username='operator'").await?;
                 assert!(account(&pool, "issuer", "uid").await?.is_none());
-                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader").await, Err(AppError::Unauthorized)));
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", false).await, Err(AppError::Unauthorized)));
+                let mut db = pool.get().await?;
+                db.batch_execute("INSERT INTO local_users (id,username,name,email,role,created_by,source) VALUES
+                    ('ab180a43-e2df-4dca-afd8-6e9a15b23d7c','legacy','Existing','Legacy@example.org','moderator','test','oidc'),
+                    (gen_random_uuid(),'duplicate1','Duplicate 1','duplicate@example.org','reader','test','oidc'),
+                    (gen_random_uuid(),'duplicate2','Duplicate 2','DUPLICATE@example.org','reader','test','oidc')").await?;
+                drop(db);
+                let mut claims = IdClaims {
+                    sub: Some("first-subject".into()),
+                    preferred_username: "fresh-login".into(),
+                    email: Some("legacy@example.org".into()),
+                    email_verified: false,
+                    name: None,
+                    nonce: None,
+                };
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
+                claims.email_verified = true;
+                claims.preferred_username = "admin".into();
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
+                claims.preferred_username = "fresh-login".into();
+                let existing = sign_in(&pool, "issuer", &claims, "reader", true).await?;
+                assert_eq!(existing.id, Uuid::parse_str("ab180a43-e2df-4dca-afd8-6e9a15b23d7c")?);
+                assert_eq!(existing.role, "moderator");
+                assert_eq!(existing.username, "legacy");
+
+                claims.email = None;
+                assert_eq!(sign_in(&pool, "issuer", &claims, "reader", false).await?.id, existing.id);
+                claims.sub = Some("different-subject".into());
+                claims.email = Some("legacy@example.org".into());
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
+                claims.email = Some("duplicate@example.org".into());
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
                 Ok(())
             }.await;
             pool.get().await?.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).await?;

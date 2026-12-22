@@ -340,6 +340,8 @@ struct IdClaims {
     name: Option<String>,
     #[serde(default)]
     email: Option<String>,
+    #[serde(default)]
+    email_verified: bool,
     nonce: Option<String>,
 }
 
