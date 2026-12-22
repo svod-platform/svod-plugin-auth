@@ -47,13 +47,15 @@ struct Account {
     role: String,
 }
 
-async fn account(pool: &PgPool, issuer: &str, subject: &str) -> ApiResult<Option<Account>> {
+async fn account(pool: &PgPool, issuer: &str, subject: &str, allow_bound_local: bool) -> ApiResult<Option<Account>> {
     let mut db = pool.get().await.map_err(internal)?;
     sql_query("SELECT u.id,u.auth_revision,u.username,u.name,u.role FROM auth_oidc_subjects s
-        JOIN local_users u ON u.id=s.user_id WHERE s.issuer=$1 AND s.subject=$2 AND u.source='oidc' AND u.active")
-        .bind::<Text,_>(issuer).bind::<Text,_>(subject).get_result(&mut *db).await.optional().map_err(internal)
+        JOIN local_users u ON u.id=s.user_id WHERE s.issuer=$1 AND s.subject=$2
+          AND (u.source='oidc' OR ($3 AND u.source='local')) AND u.active")
+        .bind::<Text,_>(issuer).bind::<Text,_>(subject).bind::<diesel::sql_types::Bool,_>(allow_bound_local).get_result(&mut *db).await.optional().map_err(internal)
 }
 
+#[cfg(test)]
 async fn sign_in(
     pool: &PgPool,
     issuer: &str,
@@ -61,12 +63,23 @@ async fn sign_in(
     default_role: &str,
     link_by_email: bool,
 ) -> ApiResult<Account> {
+    sign_in_with_legacy_local(pool, issuer, claims, default_role, link_by_email, &[]).await
+}
+
+async fn sign_in_with_legacy_local(
+    pool: &PgPool,
+    issuer: &str,
+    claims: &IdClaims,
+    default_role: &str,
+    link_by_email: bool,
+    approved_local_users: &[Uuid],
+) -> ApiResult<Account> {
     let subject = claims
         .sub
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .ok_or(AppError::Unauthorized)?;
-    if let Some(user) = account(pool, issuer, subject).await? {
+    if let Some(user) = account(pool, issuer, subject, true).await? {
         return Ok(user);
     }
     let username = crate::user_admin::norm_username(&claims.preferred_username)?;
@@ -86,7 +99,8 @@ async fn sign_in(
             ), linked AS (
                 INSERT INTO auth_oidc_subjects (issuer,subject,user_id)
                 SELECT $1,$2,c.id FROM candidates c
-                WHERE c.source='oidc' AND c.active AND (SELECT count(*) FROM candidates)=1
+                WHERE (c.source='oidc' OR (c.source='local' AND c.id=ANY($5) AND c.username=$4))
+                  AND c.active AND (SELECT count(*) FROM candidates)=1
                   AND NOT EXISTS (SELECT FROM local_users u WHERE u.username=$4 AND u.id<>c.id)
                 ON CONFLICT DO NOTHING RETURNING user_id
             ) SELECT c.id,c.auth_revision,c.username,c.name,c.role
@@ -96,6 +110,7 @@ async fn sign_in(
             .bind::<Text, _>(subject)
             .bind::<Text, _>(email)
             .bind::<Text, _>(&username)
+            .bind::<diesel::sql_types::Array<SqlUuid>, _>(approved_local_users)
             .get_result(&mut *db)
             .await
             .optional()
@@ -152,12 +167,22 @@ pub(super) async fn complete(
 ) -> ApiResult<CookieJar> {
     let service = cx.platform.require::<Sessions>();
     let role = crate::pg::default_role(&cx.platform);
-    let user = sign_in(
+    // Only UUIDs explicitly reviewed by the operator are eligible for the one-time transfer.
+    // Malformed input fails closed; the empty list preserves all existing behavior.
+    let approved_local_users = std::env::var("SVOD_OIDC_LEGACY_LOCAL_USERS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| {
+            value.split(',').map(|id| Uuid::parse_str(id.trim())).collect::<Result<Vec<_>, _>>().ok()
+        })
+        .unwrap_or_default();
+    let user = sign_in_with_legacy_local(
         &service.pool,
         &rt.cfg.issuer,
         claims,
         &role,
         svod_kernel::config::flag("SVOD_OIDC_LINK_VERIFIED_EMAIL"),
+        &approved_local_users,
     )
     .await?;
     let jar = service
@@ -216,7 +241,7 @@ impl OidcTokenResolver for Resolver {
             return None;
         }
         let claims = super::verify_access_token(&rt, bearer, &audience).await?;
-        let user = account(&self.0.pool, &rt.cfg.issuer, &claims.sub?)
+        let user = account(&self.0.pool, &rt.cfg.issuer, &claims.sub?, false)
             .await
             .ok()??;
         Some(AuthUser {
@@ -245,21 +270,61 @@ mod tests {
             let schema = format!("oidc_test_{}", Uuid::new_v4().simple());
             db.batch_execute(&format!("BEGIN; CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}")).await?;
             for m in crate::AuthPlugin::core().migrations().iter().chain(MIGRATIONS) { db.batch_execute(m.sql).await?; }
-            db.batch_execute("INSERT INTO local_users (id,username,name,email,role,created_by) VALUES (gen_random_uuid(),'admin','Local','shared@example.org','admin','test');
+            db.batch_execute("INSERT INTO local_users (id,username,name,email,role,created_by) VALUES (gen_random_uuid(),'admin','Local','shared@example.org','admin','test'),
+                ('9c946eb7-dc1c-4c55-9672-36029da064c0','legacy-admin','Legacy Local','legacy-local@example.org','admin','test'),
+                (gen_random_uuid(),'emergency','Emergency','breakglass@example.org','admin','test');
                 INSERT INTO oidc_role_grants (id,username,role,created_by) VALUES (gen_random_uuid(),'operator','member','test'); COMMIT").await?;
             db.batch_execute(&format!("SET search_path TO {schema}")).await?;
             drop(db);
             let result = async {
                 let mut claims = IdClaims { sub: Some("uid".into()), preferred_username: "admin".into(), name: None, email: Some("shared@example.org".into()), email_verified: true, nonce: None };
                 assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
+                // An administrator-approved subject binding preserves the local account and its role.
+                // Neither a different subject nor the bearer resolver may use this local binding.
+                pool.get().await?.batch_execute("INSERT INTO auth_oidc_subjects (issuer,subject,user_id)
+                    SELECT 'issuer','approved-admin-subject',id FROM local_users WHERE username='admin'").await?;
+                assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", true).await, Err(AppError::Unauthorized)));
+                let mut approved = IdClaims { sub: Some("approved-admin-subject".into()), preferred_username: "external-admin".into(), name: None, email: None, email_verified: false, nonce: None };
+                let admin = sign_in(&pool, "issuer", &approved, "reader", true).await?;
+                assert_eq!(admin.username, "admin");
+                assert_eq!(admin.role, "admin");
+                assert_eq!(account(&pool, "issuer", "approved-admin-subject", true).await?.unwrap().id, admin.id);
+                assert!(account(&pool, "issuer", "approved-admin-subject", false).await?.is_none());
+                assert!(account(&pool, "other", "approved-admin-subject", true).await?.is_none());
+                pool.get().await?.batch_execute("UPDATE local_users SET active=false WHERE id IN
+                    (SELECT user_id FROM auth_oidc_subjects WHERE subject='approved-admin-subject')").await?;
+                assert!(account(&pool, "issuer", "approved-admin-subject", true).await?.is_none());
+                approved.preferred_username = "admin".into();
+                assert!(matches!(sign_in(&pool, "issuer", &approved, "reader", true).await, Err(AppError::Unauthorized)));
+                let approved = [Uuid::parse_str("9c946eb7-dc1c-4c55-9672-36029da064c0")?];
+                claims.preferred_username = "legacy-admin".into();
+                claims.email = Some("legacy-local@example.org".into());
+                claims.email_verified = false;
+                assert!(matches!(sign_in_with_legacy_local(&pool, "issuer", &claims, "reader", true, &approved).await, Err(AppError::Unauthorized)));
+                claims.email_verified = true;
+                claims.preferred_username = "wrong-login".into();
+                assert!(matches!(sign_in_with_legacy_local(&pool, "issuer", &claims, "reader", true, &approved).await, Err(AppError::Unauthorized)));
+                claims.preferred_username = "emergency".into();
+                claims.email = Some("breakglass@example.org".into());
+                assert!(matches!(sign_in_with_legacy_local(&pool, "issuer", &claims, "reader", true, &approved).await, Err(AppError::Unauthorized)));
+                claims.preferred_username = "legacy-admin".into();
+                claims.email = Some("legacy-local@example.org".into());
+                claims.sub = Some("legacy-admin".into());
+                let migrated = sign_in_with_legacy_local(&pool, "issuer", &claims, "reader", true, &approved).await?;
+                assert_eq!(migrated.id, approved[0]);
+                assert_eq!(migrated.role, "admin");
+                assert_eq!(sign_in(&pool, "issuer", &claims, "reader", false).await?.id, approved[0]);
+                assert!(account(&pool, "issuer", "legacy-admin", false).await?.is_none());
+                claims.sub = Some("uid".into());
+                assert!(matches!(sign_in_with_legacy_local(&pool, "issuer", &claims, "reader", true, &approved).await, Err(AppError::Unauthorized)));
                 claims.preferred_username = "operator".into();
                 let first = sign_in(&pool, "issuer", &claims, "reader", false).await?;
                 assert_eq!(first.role, "member");
-                assert!(account(&pool, "other", "uid").await?.is_none());
+                assert!(account(&pool, "other", "uid", false).await?.is_none());
                 claims.preferred_username = "renamed".into();
                 assert_eq!(sign_in(&pool, "issuer", &claims, "reader", false).await?.id, first.id);
                 pool.get().await?.batch_execute("UPDATE local_users SET active=false WHERE username='operator'").await?;
-                assert!(account(&pool, "issuer", "uid").await?.is_none());
+                assert!(account(&pool, "issuer", "uid", false).await?.is_none());
                 assert!(matches!(sign_in(&pool, "issuer", &claims, "reader", false).await, Err(AppError::Unauthorized)));
                 let mut db = pool.get().await?;
                 db.batch_execute("INSERT INTO local_users (id,username,name,email,role,created_by,source) VALUES
