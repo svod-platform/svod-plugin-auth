@@ -289,11 +289,17 @@ fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
     let nonce = uuid::Uuid::new_v4().to_string();
 
     let e = |s: &str| urlencoding::encode(s).into_owned();
+    let scope = if svod_kernel::config::flag("SVOD_OIDC_LINK_VERIFIED_EMAIL") {
+        "openid profile email"
+    } else {
+        "openid profile"
+    };
     let auth_url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope=openid%20profile&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
         rt.auth_endpoint,
         e(&rt.cfg.client_id),
         e(&rt.cfg.redirect_uri),
+        e(scope),
         e(&state),
         e(&nonce),
         e(&challenge),
