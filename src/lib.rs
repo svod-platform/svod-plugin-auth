@@ -205,7 +205,7 @@ impl Plugin for AuthPlugin {
 }
 
 /// Конфиг OIDC-клиента из эффективных настроек. None — issuer не задан.
-/// Строится ЗДЕСЬ: форму настроек ЕЛК знает плагин входа, а не оболочка.
+/// Сопоставление полей настроек с конфигурацией клиента выполняет модуль входа.
 pub fn oidc_config(s: &svod_kernel::domain::settings::Settings) -> Option<OidcConfig> {
     if !s.oidc_configured() {
         return None;

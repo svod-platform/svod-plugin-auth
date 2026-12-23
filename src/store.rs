@@ -1,8 +1,6 @@
 //! Доменные типы и порт хранилища аутентификации (учётки, входы, 2ФА, токены регистрации, выдачи ролей).
 //!
-//! Переехали из ядра (фаза 6, шаг 3): ядро — это словарь и загрузчик, доменные
-//! типы и порты принадлежат тому, кто их определяет. Реализацию порта
-//! регистрирует хост в реестре служб (`Platform`), плагин достаёт её по типу.
+//! Модуль получает реализацию порта по типу из реестра служб (`Platform`).
 
 use async_trait::async_trait;
 use jiff::Timestamp;
@@ -35,8 +33,8 @@ pub struct RegistrationTokenNew {
     pub created_by: String,
 }
 
-/// Предназначенная роль для входа через ЕЛК: заданное заранее «логин → роль».
-/// Применяется один раз при первом заведении пользователя из ЕЛК.
+/// Предназначенная роль для входа через OIDC: заданное заранее «логин → роль».
+/// Применяется один раз при первом заведении пользователя от провайдера OIDC.
 #[derive(Debug, Clone)]
 pub struct OidcRoleGrant {
     pub id: Uuid,
@@ -48,7 +46,7 @@ pub struct OidcRoleGrant {
     pub created_at: Timestamp,
 }
 
-/// Данные для создания предназначенной роли ЕЛК.
+/// Данные для создания предназначенной роли OIDC.
 #[derive(Debug, Clone)]
 pub struct OidcRoleGrantNew {
     pub username: String,
@@ -68,7 +66,7 @@ pub struct LocalUser {
     pub active: bool,
     pub created_at: Timestamp,
     pub created_by: String,
-    /// Источник учётной записи: `local` (вход по паролю) | `oidc` (вход через ЕЛК).
+    /// Источник учётной записи: `local` (вход по паролю) | `oidc` (вход через OIDC).
     pub source: String,
     /// Аватар: ключ/URL картинки в общем хранилище (`/api/v1/uploads/…`). None — нет.
     pub avatar_url: Option<String>,
@@ -224,14 +222,14 @@ pub trait RegistrationRepo: Send + Sync {
     async fn delete_registration_token(&self, id: Uuid) -> ApiResult<bool>;
 }
 
-/// Суб-порт: предназначенные роли ЕЛК (логин → роль до первого входа).
+/// Суб-порт: предназначенные роли OIDC (логин → роль до первого входа).
 #[async_trait]
 pub trait OidcGrantRepo: Send + Sync {
-    /// Создать предназначенную роль ЕЛК («логин → роль»).
+    /// Создать предназначенную роль OIDC («логин → роль»).
     async fn create_oidc_role_grant(&self, g: OidcRoleGrantNew) -> ApiResult<OidcRoleGrant>;
-    /// Все предназначенные роли ЕЛК (свежие сначала) — для админки.
+    /// Все предназначенные роли OIDC (свежие сначала) — для админки.
     async fn list_oidc_role_grants(&self) -> ApiResult<Vec<OidcRoleGrant>>;
-    /// Удалить предназначенную роль ЕЛК. true — если была.
+    /// Удалить предназначенную роль OIDC. true — если была.
     async fn delete_oidc_role_grant(&self, id: Uuid) -> ApiResult<bool>;
 }
 
@@ -258,9 +256,8 @@ pub struct ApiToken {
     /// Когда токеном пользовались в последний раз. `None` — ни разу с момента,
     /// как отметка появилась. Обновляется с загрубением (см. `touch_api_token`).
     pub last_used_at: Option<Timestamp>,
-    /// Область действия: `full` — всё, что может владелец; `drafts` — только
-    /// создание и правка черновиков (для ИИ-помощника). Чем именно ограничен
-    /// `drafts`, решает продукт: он знает свои маршруты.
+    /// `full` даёт доступ в пределах прав владельца, `drafts` ограничивает его
+    /// созданием и правкой черновиков. Маршруты определяет приложение.
     pub scope: String,
 }
 
@@ -306,7 +303,7 @@ pub trait ApiTokenRepo: Send + Sync {
     async fn remember_token_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<()>;
     /// Создан ли объект этим токеном.
     async fn token_owns_object(&self, token_id: Uuid, object_id: Uuid) -> ApiResult<bool>;
-    /// Сколько объектов создал токен — для лимита на токен помощника.
+    /// Число созданных объектов для проверки лимита токена.
     async fn count_token_objects(&self, token_id: Uuid) -> ApiResult<u64>;
 }
 

@@ -8,7 +8,7 @@
 /// Настройки OIDC-клиента (Keycloak). Все обязательны при включении.
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
-    /// URL realm-а: http://localhost:8081/realms/airegistry
+    /// URL области OIDC, например `https://id.example.org/realms/example`.
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
@@ -59,9 +59,8 @@ const TX_PATH: &str = "/api/v1/auth/oidc";
 /// id_token хранится для end-session (id_token_hint при выходе).
 const ID_COOKIE: &str = "oidc_id";
 const ID_PATH: &str = "/api/v1/auth";
-/// Метка выхода: случайный state, с которым ЕЛК вернёт браузер после
-/// завершения своей сессии. Лежит в куке на пути колбэка — колбэк по ней
-/// отличает возврат после выхода от входа.
+/// Случайный `state` отличает возврат от провайдера после выхода от нового входа.
+/// Он хранится в cookie на пути обработчика возврата.
 const LOGOUT_COOKIE: &str = "oidc_logout";
 
 struct Runtime {
@@ -76,7 +75,7 @@ struct Runtime {
 }
 
 // RwLock+Arc (не OnceLock): Runtime переинициализируется на лету при сохранении
-// настроек ЕЛК в админке (DB + env-override) с повторным discovery. Читатели
+// настроек OIDC в админке (DB + env-override) с повторным discovery. Читатели
 // берут owned Arc и держат его через .await (lock сразу отпускается).
 pub(crate) struct Client {
     runtime: RwLock<Option<Arc<Runtime>>>,
@@ -138,7 +137,7 @@ struct Discovery {
 /// Discovery (.well-known) и сборка Runtime. None — issuer недоступен/некорректен
 /// (остаётся локальный вход).
 async fn build_runtime(cfg: OidcConfig, secret: String) -> Option<Runtime> {
-    // Таймаут: чтобы сохранение настроек ЕЛК с недоступным issuer не висло.
+    // Ограничиваем ожидание, чтобы недоступный провайдер не задерживал сохранение настроек.
     let http = reqwest::Client::builder()
         .tls_certs_only(builtin_roots())
         .timeout(std::time::Duration::from_secs(10))
@@ -256,11 +255,11 @@ fn decode_tx(rt: &Runtime, token: &str) -> Option<Tx> {
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthProviders {
-    /// Доступен ли вход через ЕЛК (OIDC настроен).
+    /// Настроен ли вход через OIDC.
     pub oidc: bool,
     /// Разрешён ли самописный вход (логин/пароль).
     pub local_login: bool,
-    /// Авто-редирект на ЕЛК при отключённом локальном входе.
+    /// Перенаправлять к провайдеру OIDC, если локальный вход отключён.
     pub oidc_auto_redirect: bool,
     pub oidc_logout_post: bool,
     pub credentials_change_ends_session: bool,
@@ -380,9 +379,8 @@ pub async fn callback(
             .into_response()
     };
 
-    // Возврат после выхода из ЕЛК. Адрес возврата после выхода ЕЛК принимает
-    // только из списка адресов колбэка клиента, отдельного у нас нет — поэтому
-    // ЕЛК присылает браузер сюда же, без кода и с нашей меткой.
+    // При выходе провайдер возвращает браузер на тот же адрес, что при входе,
+    // но без кода авторизации и с меткой завершения сессии.
     let mark = jar.get(LOGOUT_COOKIE).map(|c| c.value().to_string());
     if is_logout_return(q.code.as_deref(), q.state.as_deref(), mark.as_deref()) {
         let jar = jar.remove(Cookie::build(LOGOUT_COOKIE).path(TX_PATH).build());
@@ -463,12 +461,9 @@ fn finish_login(jar: CookieJar, id_token: String, rt: &Runtime, secure: bool) ->
 }
 
 fn end_session(state: &AppState, jar: CookieJar, secure: bool, headers: &HeaderMap) -> Response {
-    // Полный выход: гасим и нашу сессию, и сессию ЕЛК.
-    //
-    // Раньше гасили только свою. Сессия ЕЛК оставалась, и следующий человек за
-    // тем же компьютером, нажав «Войти», попадал внутрь под чужой учёткой без
-    // пароля. Единый вход ВШЭ общий, поэтому выход завершает его и в остальных
-    // сервисах вуза — это осознанно, решение 05.10.2026.
+    // Завершаем локальную сессию и по возможности сессию провайдера.
+    // Иначе следующий вход с этого устройства может пройти без запроса пароля.
+    // Выход у провайдера может затронуть и другие приложения с общим входом.
     let id_token = jar.get(ID_COOKIE).map(|c| c.value().to_string());
     let jar = jar.remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
     let to_elk = runtime(state).and_then(|rt| {
@@ -493,8 +488,8 @@ fn end_session(state: &AppState, jar: CookieJar, secure: bool, headers: &HeaderM
                 .build();
             logout_response(jar.add(mark), &url, headers)
         }
-        // ЕЛК выключен или не отдал адрес выхода — выходим только у себя.
-        // Метка «только что вышли» не даёт странице входа сразу увести на ЕЛК.
+        // Без адреса выхода провайдера завершаем только локальную сессию.
+        // Метка выхода предотвращает немедленный повторный вход через OIDC.
         None => logout_response(jar, "/login?logout=1", headers),
     }
 }
@@ -517,11 +512,10 @@ fn logout_response(jar: CookieJar, url: &str, headers: &HeaderMap) -> Response {
     }
 }
 
-/// Адрес выхода ЕЛК.
+/// Адрес завершения сессии у провайдера OIDC.
 ///
-/// `post_logout_redirect_uri` — наш адрес колбэка: другого ЕЛК не примет,
-/// список адресов выхода у клиента совпадает со списком адресов колбэка
-/// (проверено 05.10.2026: колбэк — 302, страница входа и корень — 400).
+/// Для `post_logout_redirect_uri` используем адрес обратного вызова клиента.
+/// Его нужно зарегистрировать у провайдера как допустимый адрес после выхода.
 ///
 /// `id_token_hint` передаём, когда он есть: без него Keycloak при живой сессии
 /// показывает свою страницу «Вы уверены, что хотите выйти?».
@@ -605,15 +599,10 @@ async fn validate_id_token(
     Ok(data.claims)
 }
 
-// ── Bearer-токены OAuth: доступ для внешних клиентов (ChatGPT и подобные) ────
+// Внешний OAuth-клиент передаёт `Authorization: Bearer` от имени пользователя.
+// Каждый запрос проверяется и попадает в аудит под его учётной записью.
 //
-// Зачем. Клиенты вроде ChatGPT ходят в MCP по OAuth: человек входит под собой,
-// клиент получает access-token и шлёт его в `Authorization: Bearer`. До сих пор
-// такой токен у нас не принимался, и единственным способом дать доступ было
-// выдать API-токен — общий, под одной учёткой. Двое людей в двух чатах работали
-// бы правами `badlord` (админ), и в журнале обе сессии выглядели бы одинаково.
-//
-// ЧТО ЗДЕСЬ ПРОВЕРЯЕТСЯ И ПОЧЕМУ ИМЕННО ЭТО:
+// Проверки токена:
 //
 // 1. Подпись по JWKS издателя. Алгоритм ЗАДАЁМ САМИ (RS256), а не берём из
 //    заголовка токена: иначе подделыватель объявит `alg: none` или подсунет
@@ -623,13 +612,10 @@ async fn validate_id_token(
 // 4. Адресат (`aud`) из OIDC_BEARER_AUDIENCE. Если список пуст, Bearer отключён.
 // 5. Связь (issuer, sub) с активной учётной записью из auth_oidc_subjects.
 //
-// Права берутся из НАШЕЙ учётки, а не из ролей в токене: роли в Keycloak
-// принадлежат Keycloak, а кто у нас менеджер — знаем мы.
+// Права определяет локальная учётная запись, а не роли из токена провайдера.
 
-/// Кому должен быть выдан Bearer-токен провайдера: значения `aud` через запятую.
-/// Для MCP это адрес ресурса из его метаданных (RFC 9728), например
-/// `https://mcp.example.ru/mcp`; в Keycloak его кладёт в токен audience-mapper
-/// клиента.
+/// Допустимые значения `aud` для Bearer-токенов провайдера, через запятую.
+/// Аудитория токена должна соответствовать запрашиваемому ресурсу.
 fn bearer_audience() -> Vec<String> {
     parse_audiences(svod_kernel::config::str_var("OIDC_BEARER_AUDIENCE").as_deref())
 }
@@ -859,7 +845,7 @@ mod logout_tests {
         assert!(url.starts_with(END));
         let q = query(&url)?;
         assert_eq!(q["client_id"], "rai");
-        // Другой адрес ЕЛК не примет: список адресов выхода = список колбэков.
+        // После выхода браузер возвращается на зарегистрированный адрес клиента.
         assert_eq!(q["post_logout_redirect_uri"], CB);
         assert_eq!(q["state"], "s1");
         // Без подсказки Keycloak спрашивает «Вы уверены?» при живой сессии.
@@ -869,8 +855,7 @@ mod logout_tests {
 
     #[test]
     fn end_session_url_without_id_token_still_logs_out() -> anyhow::Result<()> {
-        // Кука с id_token могла пропасть — выход всё равно идёт через ЕЛК,
-        // пусть и с его страницей подтверждения.
+        // Без cookie с `id_token` провайдер может запросить подтверждение выхода.
         let q = query(
             &end_session_url(END, "rai", CB, None, "s1")
                 .ok_or_else(|| anyhow::anyhow!("missing logout URL"))?,
