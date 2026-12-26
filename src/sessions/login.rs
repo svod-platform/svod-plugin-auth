@@ -54,7 +54,7 @@ impl IntoResponse for AttemptError {
             Self::Api(err) => err.into_response(),
             Self::Limited => (
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({"error":"Слишком много попыток. Повторите позже."})),
+                Json(serde_json::json!({"error":"Too many attempts. Try again later."})),
             )
                 .into_response(),
         }
@@ -110,9 +110,12 @@ async fn check_factor(cx: &AuthCtx, user: &CurrentUser) -> Result<(), AttemptErr
 
 #[utoipa::path(
     post, path = "/api/v1/auth/totp/enable", tag = "auth",
-    description = "Подтвердить код и включить 2FA. Возвращает резервные коды (показываются один раз).",
+    description = "Verify the code and enable 2FA. Returns recovery codes (shown once).",
     request_body = TotpCodeRequest,
-    responses((status = 200, body = handlers::TotpEnableResponse), (status = 400), (status = 401))
+    responses(
+        (status = 200, body = handlers::TotpEnableResponse, headers(("Set-Cookie" = String))),
+        (status = 400), (status = 401), (status = 429, body = svod_kernel::error::ErrorBody)
+    )
 )]
 pub(crate) async fn enable(
     State(cx): State<AuthCtx>,
@@ -128,9 +131,12 @@ pub(crate) async fn enable(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/totp/disable", tag = "auth",
-    description = "Отключить 2FA (нужен действующий код из приложения или резервный код).",
+    description = "Disable 2FA (requires a valid authenticator code or recovery code).",
     request_body = TotpCodeRequest,
-    responses((status = 204), (status = 400), (status = 401))
+    responses(
+        (status = 204, headers(("Set-Cookie" = String))),
+        (status = 400), (status = 401), (status = 404), (status = 429, body = svod_kernel::error::ErrorBody)
+    )
 )]
 pub(crate) async fn disable(
     State(cx): State<AuthCtx>,
@@ -174,9 +180,18 @@ async fn complete(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/login", tag = "auth",
-    description = "Локальный вход по логину/паролю (принимает логин ИЛИ почту) — ставит cookie-сессию.",
+    description = "Local username/password sign-in (accepts a username OR email address); sets a session cookie.",
+    params(("User-Agent" = Option<String>, Header)),
     request_body = LoginRequest,
-    responses((status = 200, body = LoginResponse), (status = 401), (status = 403), (status = 409), (status = 429))
+    responses(
+        (status = 200, body = LoginResponse, headers(("Set-Cookie" = String))),
+        (status = 400, description = "Invalid JSON", body = String, content_type = "text/plain"),
+        (status = 401), (status = 403), (status = 409),
+        (status = 413, body = String, content_type = "text/plain"),
+        (status = 415, body = String, content_type = "text/plain"),
+        (status = 422, body = String, content_type = "text/plain"),
+        (status = 429, body = svod_kernel::error::ErrorBody), (status = 503)
+    )
 )]
 pub(crate) async fn password(
     State(cx): State<AuthCtx>,
@@ -217,7 +232,7 @@ pub(crate) async fn password(
     {
         if cx.platform.get::<crate::TotpPlugin>().is_none() {
             return Err(AppError::NotConfigured(
-                "Для учётной записи требуется модуль auth-totp".into(),
+                "The auth-totp module is required for this account".into(),
             )
             .into());
         }
@@ -247,9 +262,18 @@ pub(crate) async fn password(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/login/totp", tag = "auth",
-    description = "Шаг 2 входа: код второго фактора (из приложения или резервный). Нужна pre2fa-cookie.",
+    description = "Sign-in step 2: second-factor code (from an authenticator app or a recovery code). Requires a pre2fa cookie.",
+    params(("User-Agent" = Option<String>, Header)),
     request_body = TotpCodeRequest,
-    responses((status = 200, body = LoginResponse), (status = 401), (status = 403), (status = 409), (status = 429))
+    responses(
+        (status = 200, body = LoginResponse, headers(("Set-Cookie" = String))),
+        (status = 400, description = "Invalid JSON", body = String, content_type = "text/plain"),
+        (status = 401), (status = 403), (status = 409),
+        (status = 413, body = String, content_type = "text/plain"),
+        (status = 415, body = String, content_type = "text/plain"),
+        (status = 422, body = String, content_type = "text/plain"),
+        (status = 429, body = svod_kernel::error::ErrorBody)
+    )
 )]
 pub(crate) async fn factor(
     State(cx): State<AuthCtx>,

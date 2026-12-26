@@ -1,15 +1,13 @@
-//! Минимальный OAuth 2.0 (authorization code + PKCE S256) для внешнего
-//! приложения ИИ-помощника: приложение отправляет человека в реестр, тот входит
-//! и разрешает доступ, приложение получает токен «только черновики» ОТ ИМЕНИ
-//! этого человека. Черновики, созданные помощником, записываются на него.
+//! OAuth 2.0 for an external application: authorization code with PKCE S256. After signing in and
+//! granting access, the application receives a `drafts` token. The user remains the author of
+//! drafts they create.
 //!
-//! Клиент один и задаётся окружением: `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_NAME`,
-//! `OAUTH_REDIRECT_URIS` (через запятую, точное совпадение),
-//! `OAUTH_TOKEN_TTL_HOURS` (срок токена, по умолчанию 8). Без `OAUTH_CLIENT_ID`
-//! вход для приложений выключен.
+//! One client, configured through the environment: `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_NAME`,
+//! `OAUTH_REDIRECT_URIS` (comma-separated, exact match), `OAUTH_TOKEN_TTL_HOURS` (token lifetime,
+//! default 8). Without `OAUTH_CLIENT_ID`, sign-in for applications is disabled.
 //!
-//! shortcut: коды живут в памяти процесса (60 с); при нескольких репликах API
-//! или перезапуске посреди входа человеку придётся нажать «Разрешить» ещё раз.
+//! Shortcut: codes live in process memory for 60 s; with multiple API replicas or a restart during
+//! sign-in, the user will have to click “Allow” again.
 use std::collections::{HashMap, hash_map::Entry};
 use std::num::IntErrorKind;
 use std::sync::{Arc, Mutex};
@@ -79,15 +77,15 @@ fn client() -> Option<Client> {
     })
 }
 
-/// Клиент известен и адрес возврата разрешён (точное совпадение строки).
+/// The client is known and the redirect URI is allowed (exact string match).
 fn check(client_id: &str, redirect_uri: &str) -> ApiResult<Client> {
-    let c = client().ok_or_else(|| AppError::BadRequest("вход для приложений выключен".into()))?;
+    let c = client().ok_or_else(|| AppError::BadRequest("app sign-in is disabled".into()))?;
     if c.id != client_id {
-        return Err(AppError::BadRequest("неизвестное приложение".into()));
+        return Err(AppError::BadRequest("unknown application".into()));
     }
     if !c.redirect_uris.iter().any(|u| u == redirect_uri) {
         return Err(AppError::BadRequest(
-            "адрес возврата приложению не разрешён".into(),
+            "return URL is not allowed for this application".into(),
         ));
     }
     Ok(c)
@@ -129,7 +127,7 @@ struct ClientQuery {
     redirect_uri: String,
 }
 
-/// Для экрана согласия: как зовут приложение (и годится ли запрос вообще).
+/// For the consent screen: the application’s name, and whether the request is valid at all.
 #[utoipa::path(get,path="/api/v1/oauth/client",tag="auth",params(ClientQuery),
     responses((status=200,body=Object),(status=400)))]
 async fn client_info(Query(q): Query<ClientQuery>) -> ApiResult<Json<serde_json::Value>> {
@@ -152,8 +150,8 @@ struct AuthorizeRequest {
     state: String,
 }
 
-/// Человек нажал «Разрешить». Только из сессии браузера: токен (в том числе
-/// выданный этим же входом) не может разрешать доступ сам себе.
+/// The user clicked “Allow.” Browser session only: a token (including one issued by this same
+/// sign-in) cannot grant access to itself.
 #[utoipa::path(post,path="/api/v1/oauth/authorize",tag="auth",request_body=AuthorizeRequest,
     responses((status=200,body=Object),(status=400),(status=401),(status=403)))]
 async fn authorize(
@@ -168,12 +166,12 @@ async fn authorize(
     check(&req.client_id, &req.redirect_uri)?;
     if req.code_challenge_method != "S256" || req.code_challenge.len() < 43 {
         return Err(AppError::BadRequest(
-            "нужен PKCE: code_challenge_method=S256".into(),
+            "PKCE required: code_challenge_method=S256".into(),
         ));
     }
     if !req.scope.is_empty() && req.scope != SCOPE_DRAFTS {
         return Err(AppError::BadRequest(
-            "приложению доступна только область drafts".into(),
+            "only the drafts scope is available to this application".into(),
         ));
     }
     let code = format!(
@@ -236,7 +234,7 @@ struct TokenRequest {
     code_verifier: String,
 }
 
-/// Ошибка в форме RFC 6749 §5.2 — её понимают готовые клиенты OAuth.
+/// Error in RFC 6749 §5.2 format, understood by existing OAuth clients.
 fn oauth_error(code: &str, desc: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -253,8 +251,8 @@ fn server_error() -> Response {
         .into_response()
 }
 
-/// Обмен кода на токен. Ошибка настройки срока не расходует код;
-/// обычные отказы при обмене по-прежнему расходуют его.
+/// Exchange a code for a token. A token lifetime configuration error does not consume the code;
+/// ordinary exchange failures still consume it.
 #[utoipa::path(post,path="/api/v1/oauth/token",tag="auth",
     request_body(content=TokenRequest,content_type="application/x-www-form-urlencoded"),
     responses((status=200,body=Object),(status=400)))]
@@ -266,7 +264,7 @@ async fn token(
     if req.grant_type != "authorization_code" {
         return oauth_error(
             "unsupported_grant_type",
-            "поддерживается только authorization_code",
+            "only authorization_code is supported",
         );
     }
     exchange_code(cx.api_tokens.as_ref(), &codes, req, client().as_ref()).await
@@ -283,7 +281,7 @@ async fn exchange_code(
             return server_error();
         };
         let Entry::Occupied(entry) = m.entry(req.code) else {
-            return oauth_error("invalid_grant", "код неизвестен или уже использован");
+            return oauth_error("invalid_grant", "code is unknown or already used");
         };
         let p = entry.get();
         let now = Timestamp::now();
@@ -293,11 +291,14 @@ async fn exchange_code(
             || !pkce_ok(&req.code_verifier, &p.challenge)
         {
             entry.remove();
-            return oauth_error("invalid_grant", "код просрочен или не совпадает с запросом");
+            return oauth_error(
+                "invalid_grant",
+                "code has expired or does not match the request",
+            );
         }
         let Some(c) = client.filter(|c| c.id == p.client_id) else {
             entry.remove();
-            return oauth_error("invalid_client", "приложение больше не зарегистрировано");
+            return oauth_error("invalid_client", "application is no longer registered");
         };
         let Some((ttl_secs, expires)) = c.token_expiry(now) else {
             tracing::error!("OAUTH_TOKEN_TTL_HOURS exceeds the supported range");
@@ -305,17 +306,13 @@ async fn exchange_code(
         };
         (entry.remove(), c, ttl_secs, expires, now)
     };
-    let plaintext = format!(
-        "mytask_{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let plaintext = crate::api_token::gen_plaintext();
     let created = api_tokens
         .create_api_token(ApiTokenNew {
             user_id: p.user_id,
             username: p.username,
             owner_name: p.owner_name,
-            name: format!("{} (вход {})", c.name, now.strftime("%d.%m.%Y %H:%M UTC")),
+            name: format!("{} (login {})", c.name, now.strftime("%d.%m.%Y %H:%M UTC")),
             role: p.role,
             token_hash: hash_token(&plaintext),
             expires_at: Some(expires),
@@ -340,14 +337,14 @@ mod tests {
 
     #[test]
     fn pkce_s256_matches_rfc7636() {
-        // Пример из приложения B RFC 7636.
+        // Example from Appendix B of RFC 7636.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert!(pkce_ok(
             verifier,
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         ));
         assert!(!pkce_ok(
-            "другой",
+            "other",
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         ));
     }
@@ -404,9 +401,9 @@ mod tests {
         let (codes, mut client) = exchange_fixture();
 
         for ttl in [
-            "1000000000",          // Выход за диапазон Timestamp.
-            "9223372036854775807", // Переполнение при переводе часов в секунды.
-            "9223372036854775808", // Переполнение при чтении часов.
+            "1000000000",          // Timestamp out of range.
+            "9223372036854775807", // Overflow while converting hours to seconds.
+            "9223372036854775808", // Overflow while reading hours.
         ] {
             client.ttl_hours = Some(ttl.into());
             let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;
@@ -439,7 +436,7 @@ mod tests {
         let repo = crate::pg::MemAuth::default();
         let (codes, client) = exchange_fixture();
 
-        let res = exchange_code(&repo, &codes, request("другой"), Some(&client)).await;
+        let res = exchange_code(&repo, &codes, request("other"), Some(&client)).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(response_json(res).await?["error"], json!("invalid_grant"));
         let res = exchange_code(&repo, &codes, request(VERIFIER), Some(&client)).await;

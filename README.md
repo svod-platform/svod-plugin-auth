@@ -1,18 +1,18 @@
 # svod-plugin-auth
 
-Учётные записи, сессии PostgreSQL и модули входа для сервисов СВОД.
+Accounts, PostgreSQL sessions, and login modules for SVOD services.
 
-## Миграция auth и RBAC
+## Auth and RBAC migration
 
-1. Обновите вместе `svod-kernel` 0.4, `svod-host` с поддержкой `SessionLayer` и `svod-plugin-auth`. Замените значение `AuthPlugin`, `AuthPlugin::local()` и `AuthPlugin::managed()` на `AuthPlugin::core()` и явно зарегистрируйте нужные модули входа. Сохраните `RoleModel` продукта.
-2. Сохраните резервную копию PostgreSQL и остановите старые экземпляры. Задайте одинаковый `AUTH_SECRET` длиной не менее 32 байт для всех экземпляров. Штатные миграции сохраняют существующие UUID, роли, хеши паролей и токены. Для первого входа без OIDC заранее подготовьте в PostgreSQL активную учётную запись с ролью, у которой есть возможность `admin`. Этот крейт больше не создаёт встроенные аккаунты из `BOOTSTRAP_ADMIN_*` или демо-настроек. Токены с `legacy=true` больше не дают доступа. Замените их из действующей сессии владельца. Если токен ссылался на встроенный аккаунт без UUID, выпустите новый для аккаунта из БД. Старые записи удалять не нужно.
-3. Если сервис использовал OIDC, сначала примените миграцию модуля `auth-oidc`. До допуска трафика запишите в `auth_oidc_subjects` проверенные пары `issuer` и `sub` и UUID существующих записей `source='oidc'`. Совпадения почты или логина недостаточно. Для Bearer задайте разрешённые `aud` в `OIDC_BEARER_AUDIENCE`; без них Bearer-вход через OIDC выключен. Для изменения настроек в запущенном приложении используйте `oidc::reconfigure(&state, config)`.
-4. Старые JWT-cookie не принимаются: пользователи, переходящие с JWT, должны войти повторно. Для изменяющих запросов с действующей сессией передавайте CSRF-заголовок. Замените GET-выход OIDC на `POST /api/v1/auth/oidc/logout`; обычный выход остаётся `POST /api/v1/auth/logout`. Не обслуживайте один домен старым и новым приложением одновременно.
-5. Если продукт использует RBAC, подготовьте в PostgreSQL назначения групп и разрешений по областям для существующих UUID, затем подключите `RbacPlugin::core()`. `RoleModel` остаётся моделью ролей продукта; режимы `roles`, `hybrid` и `SVOD_RBAC_MODE` больше не используются.
+1. Update `svod-kernel` 0.4, `svod-host` with `SessionLayer` support, and `svod-plugin-auth` together. Replace `AuthPlugin`, `AuthPlugin::local()`, and `AuthPlugin::managed()` with `AuthPlugin::core()` and explicitly register the required login modules. Preserve the application's `RoleModel`.
+2. Back up PostgreSQL and stop old instances. Set the same `AUTH_SECRET` of at least 32 bytes on all instances. Standard migrations preserve existing UUIDs, roles, password hashes, and tokens. For the first login without OIDC, prepare an active PostgreSQL account in advance with a role that has the `admin` capability. This crate no longer creates built-in accounts from `BOOTSTRAP_ADMIN_*` or demo settings. Tokens with `legacy=true` no longer grant access. Replace them from an active owner session. If a token referred to a built-in account without a UUID, issue a new one for the account in the database. Old records do not need to be deleted.
+3. If the service used OIDC, first apply the `auth-oidc` module migration. Before allowing traffic, record verified `issuer` and `sub` pairs and UUIDs of existing `source='oidc'` records in `auth_oidc_subjects`. Matching email addresses or usernames is not sufficient. For Bearer, set the allowed `aud` values in `OIDC_BEARER_AUDIENCE`; without them, Bearer login via OIDC is disabled. To change settings in a running application, use `oidc::reconfigure(&state, config)`.
+4. Legacy JWT cookies are not accepted: users migrating from JWT must sign in again. For mutating requests with an active session, send a CSRF header. Replace OIDC GET logout with `POST /api/v1/auth/oidc/logout`; regular logout remains `POST /api/v1/auth/logout`. Do not serve the same domain with the old and new applications at the same time.
+5. If the application uses RBAC, prepare group and permission assignments by scope in PostgreSQL for existing UUIDs, then register `RbacPlugin::core()`. `RoleModel` remains the application's role model; the `roles`, `hybrid`, and `SVOD_RBAC_MODE` modes are no longer used.
 
-## Выбор способов входа
+## Choosing Sign-In Methods
 
-Зарегистрируйте `AuthPlugin::core()` и нужные модули из `svod_plugin_auth`. Например, ASOC подключает:
+Register `AuthPlugin::core()` and the authentication modules you need from `svod_plugin_auth`. For example:
 
 ```rust
 use svod_plugin_auth::{AuthPlugin, GeoIpPlugin, PasswordPlugin, TotpPlugin};
@@ -26,61 +26,60 @@ let plugins: Vec<Box<dyn Plugin>> = vec![
 ];
 ```
 
-| Плагин | ID | Что подключает |
+| Plugin | ID | What it provides |
 |---|---|---|
-| `GeoIpPlugin` | `auth-geoip` | Определение места входа по локальной City MMDB |
-| `PasswordPlugin` | `auth-password` | Вход по паролю, правила паролей, ограничения попыток, приглашения и сброс пароля |
-| `TotpPlugin` | `auth-totp` | Второй фактор и резервные коды. Требует `auth-password`. Без модуля пользователь с активным TOTP не войдёт по одному паролю |
-| `OidcPlugin` | `auth-oidc` | Вход через OIDC и назначения ролей. Выход через `POST /api/v1/auth/oidc/logout` с CSRF. Для Bearer обязательно задайте `OIDC_BEARER_AUDIENCE` |
-| `ApiTokenPlugin` | `auth-api-token` | Персональные токены. Для каждого запроса нужна активная учётная запись |
-| `OAuthPlugin` | `auth-oauth` | Выдача токенов приложениям по OAuth 2.0 с PKCE. Требует `auth-api-token` |
+| `GeoIpPlugin` | `auth-geoip` | Determines sign-in location using a local City MMDB |
+| `PasswordPlugin` | `auth-password` | Password sign-in, password rules, attempt limits, invitations, and password reset |
+| `TotpPlugin` | `auth-totp` | Second factor and backup codes. Requires `auth-password`. Without this module, a user with active TOTP cannot sign in with only a password |
+| `OidcPlugin` | `auth-oidc` | OIDC sign-in and role assignments. Logout via `POST /api/v1/auth/oidc/logout` with CSRF. `OIDC_BEARER_AUDIENCE` must be set for Bearer |
+| `ApiTokenPlugin` | `auth-api-token` | Personal tokens. An active account is required for every request |
+| `OAuthPlugin` | `auth-oauth` | Issues tokens to applications using OAuth 2.0 with PKCE. Requires `auth-api-token` |
 
-`GET /api/v1/auth/providers` сообщает о доступных интерактивных способах входа. Для Swagger работающего сервера хост публикует только включённые модули. Отдельная миграция `auth-oidc` создаёт таблицу связей только при подключении OIDC. Первый вход с новым `issuer` и `sub` создаёт пользователя, если логин свободен. При смене логина у провайдера связь с UUID сохраняется.
+Static OIDC requires `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` or their equivalents in Settings. The provider stays disabled if any of them is blank. Configure a local administrator before migrating.
 
-Часть платформы **«Свод»**, на которой собираются продукты НИУ ВШЭ: реестр
-ИИ-сервисов (`airegistry`) и Репозиторий исследовательских данных (`hserepo`).
+OIDC accounts are identified by `issuer` and `sub`, so a provider-side username change does not change the linked account. By default, the first sign-in with a new pair creates a user if the username is available. To allow migration by verified email, set `SVOD_OIDC_LINK_VERIFIED_EMAIL=true`. This requests the `email` scope and can link a new subject to one active OIDC account with a matching address. It never links local accounts or changes the existing account's role.
 
-Крейт версионируется независимо; продукт подключает его сабмодулем и сводит все
-ссылки на ядро к одной копии через `[patch]` — иначе типы из разных копий ядра
-не совпадут.
+`GET /api/v1/auth/providers` reports the available interactive sign-in methods and, when enabled, the CSRF cookie and header names in `csrf`. To log out through OIDC without following a cross-origin HTTP redirect, send `Accept: application/json` with the logout POST and navigate to the returned `redirectUrl`. Without that header, the same destination is returned as a 303 redirect. The host exposes only enabled modules in its live Swagger document.
 
-Модуль проверяет возможность `admin` при изменении собственной учётной записи и выборе получателей заявок на сброс пароля. Если в продукте несколько административных ролей, заявки получают все они. Это проверка `RoleModel`, а не разрешений RBAC.
+Place this crate next to `svod-kernel` in `svod/`. All modules must use the same copy of the kernel.
 
-## Управляемые сессии
+The module checks for the `admin` capability when changing one's own account and selecting recipients for password reset requests. If the application has multiple administrative roles, all of them receive the requests. This checks `RoleModel`, not RBAC permissions.
 
-`POST /api/v1/auth/login` принимает `username` и `password`. Для второго фактора отправьте `code` на `/api/v1/auth/login/totp` с той же cookie `pre2fa` в течение пяти минут. Принимается код приложения или одноразовый резервный код. Успешный вход заменяет прежнюю сессию этого клиента. В базе хранится HMAC ключа, а не сама cookie. Ротация `AUTH_SECRET` требует повторного входа. Синхронно меняйте секрет во всех экземплярах и не возвращайтесь к старому значению.
+## Managed Sessions
 
-Сессионная cookie всегда `HttpOnly`. Для изменяющих запросов с активной сессией, включая POST GraphQL, передавайте значение читаемой cookie `svod_csrf` в `X-CSRF-Token`. При потере CSRF-cookie запросите `GET /api/v1/me`. Для небраузерного клиента `X-Session-ID` заменяет только cookie сессии, требование CSRF сохраняется. Один лишь UUID из списка устройств не даёт доступа к сессии.
+`POST /api/v1/auth/login` accepts `username` and `password`. For the second factor, send `code` to `/api/v1/auth/login/totp` with the same `pre2fa` cookie within five minutes. An authenticator code or a one-time backup code is accepted. Successful sign-in replaces the client's previous session. The database stores an HMAC of the key, not the cookie itself. Rotating `AUTH_SECRET` requires users to sign in again. Change the secret synchronously across all instances and do not revert to the old value.
 
-| Маршрут относительно `/api/v1` | Действие |
+The session cookie is always `HttpOnly`. For mutating requests with an active session, including GraphQL POST, send the value of the readable `svod_csrf` cookie in `X-CSRF-Token`. If the CSRF cookie is missing, request `GET /api/v1/me`. For a non-browser client, `X-Session-ID` replaces only the session cookie; the CSRF requirement remains. A UUID from the device list alone does not grant access to a session.
+
+| Route relative to `/api/v1` | Action |
 |---|---|
-| `GET /me/sessions` | Свои устройства, статус, время входа, активности и окончания, адрес и местоположение. Фильтры `status=active\|expired\|revoked\|all`, `page`, `limit` (до 100), `sort=last_seen:desc` или `created_at:asc` |
-| `DELETE /me/sessions/{id}` | Завершить свою сессию, включая текущую |
-| `POST /me/sessions/logout-others` | Завершить остальные сеансы |
-| `POST /auth/logout` | Отозвать текущую сессию и очистить cookie |
-| `DELETE /admin/users/{id}/sessions` | Администратор завершает все сессии указанного пользователя |
-| `POST /auth/password/change` | Смена по `currentPassword` и `password`. После смены пароля, изменения роли, логина, второго фактора или блокировки нужен новый вход |
+| `GET /me/sessions` | Own devices, status, sign-in, activity, and expiration times, address, and location. Filters `status=active\|expired\|revoked\|all`, `page`, `limit` (up to 100), `sort=last_seen:desc` or `created_at:asc` |
+| `DELETE /me/sessions/{id}` | End your own session, including the current one |
+| `POST /me/sessions/logout-others` | End other sessions |
+| `POST /auth/logout` | Revoke the current session and clear the cookie |
+| `DELETE /admin/users/{id}/sessions` | An administrator ends all sessions for the specified user |
+| `POST /auth/password/change` | Change the password using `currentPassword` and `password`. After changing the password, role, username, second factor, or account lock status, a new sign-in is required |
 
-### Настройки при запуске
+### Startup Settings
 
-Для всех экземпляров используйте одну БД, одинаковые настройки и синхронизированные часы. При недоступности БД сервер не переключается на JWT.
+Use the same database, identical settings, and synchronized clocks for all instances. If the database is unavailable, the server does not fall back to JWT.
 
-| Переменные с префиксом `SVOD_SESSION_` | По умолчанию |
+| Variables prefixed with `SVOD_SESSION_` | Default |
 |---|---|
-| `MAX_AGE_SECONDS`, `TOUCH_SECONDS` | 2 592 000 секунд без активности. Обновление не чаще раза в 120 секунд или четверти срока, если она короче |
-| `ABSOLUTE_SECONDS`, `MAX_ACTIVE` | `0` отключает общий предел времени и лимит устройств. При превышении лимита завершается наименее активная сессия |
-| `COOKIE`, `HEADER` | `session`, `X-Session-ID`. Пустой `HEADER` отключает заголовок |
-| `PATH`, `DOMAIN` | `/`, только текущий хост |
-| `SECURE`, `SAME_SITE` | `COOKIE_SECURE` либо `false` для разработки, `true` в production. `Lax`; для `None` обязателен HTTPS и `Secure` |
-| `CSRF`, `CSRF_COOKIE`, `CSRF_HEADER` | `true`, `svod_csrf`, `X-CSRF-Token`. Отключение допускается только при `SameSite=Strict` |
-| `BIND_IP`, `BIND_USER_AGENT` | `false`. При включении смена адреса или клиента потребует нового входа |
+| `MAX_AGE_SECONDS`, `TOUCH_SECONDS` | 2,592,000 seconds of inactivity. Refreshed no more often than every 120 seconds or one quarter of the lifetime, whichever is shorter |
+| `ABSOLUTE_SECONDS`, `MAX_ACTIVE` | `0` disables the overall time limit and device limit. When the limit is exceeded, the least active session is terminated |
+| `COOKIE`, `HEADER` | `session`, `X-Session-ID`. An empty `HEADER` disables the header |
+| `PATH`, `DOMAIN` | `/`, current host only |
+| `SECURE`, `SAME_SITE` | `COOKIE_SECURE` or `false` for development, `true` in production. `Lax`; `None` requires HTTPS and `Secure` |
+| `CSRF`, `CSRF_COOKIE`, `CSRF_HEADER` | `true`, `svod_csrf`, `X-CSRF-Token`. Disable only with `SameSite=Strict` |
+| `BIND_IP`, `BIND_USER_AGENT` | `false`. When enabled, changing the address or client requires a new login |
 
-Префикс `SVOD_AUTH_`: `IP_LIMIT=30` за `IP_WINDOW_SECS=60`, `TOTP_LIMIT=5` за `TOTP_WINDOW_SECS=300`. После `PASSWORD_THRESHOLD=5` неверных паролей задержка удваивается от `PASSWORD_MIN_DELAY_SECS=30` до `PASSWORD_MAX_DELAY_SECS=900`. Счётчик хранится `PASSWORD_TTL_SECS=3600`. Превышение лимита возвращает HTTP 429.
+Prefix `SVOD_AUTH_`: `IP_LIMIT=30` per `IP_WINDOW_SECS=60`, `TOTP_LIMIT=5` per `TOTP_WINDOW_SECS=300`. After `PASSWORD_THRESHOLD=5` incorrect passwords, the delay doubles from `PASSWORD_MIN_DELAY_SECS=30` to `PASSWORD_MAX_DELAY_SECS=900`. The counter is stored for `PASSWORD_TTL_SECS=3600`. Exceeding the limit returns HTTP 429.
 
-Префикс `SVOD_PASSWORD_`: `MIN_LENGTH=12`, `MAX_LENGTH=128`, `REQUIRE_UPPERCASE`, `REQUIRE_LOWERCASE`, `REQUIRE_DIGIT` и `REQUIRE_SPECIAL` включены. Нужны цифра и знак пунктуации ASCII. `HISTORY=5` запрещает пять предыдущих паролей и текущий. `MAX_AGE_DAYS=0` отключает срок действия. Если включить его для прежних учётных записей, отсчёт пойдёт с даты создания до первой смены пароля. По истечении срока вход возвращает 409, пароль сбрасывает администратор. Новые пароли хешируются Argon2id (`ARGON2_M_COST=19456` КиБ, `ARGON2_T_COST=2`, `ARGON2_P_COST=1`). Старые хеши при входе не перезаписываются.
+Prefix `SVOD_PASSWORD_`: `MIN_LENGTH=12`, `MAX_LENGTH=128`, `REQUIRE_UPPERCASE`, `REQUIRE_LOWERCASE`, `REQUIRE_DIGIT`, and `REQUIRE_SPECIAL` are enabled. A digit and an ASCII punctuation mark are required. `HISTORY=5` prohibits the five previous passwords and the current one. `MAX_AGE_DAYS=0` disables expiration. If enabled for existing accounts, the countdown starts from the creation date until the password is first changed. When the password expires, login returns 409; an administrator must reset the password. New passwords are hashed with Argon2id (`ARGON2_M_COST=19456` KiB, `ARGON2_T_COST=2`, `ARGON2_P_COST=1`). Old hashes are not replaced at login.
 
 ### GeoIP
 
-`AuthPlugin::core()` без `GeoIpPlugin` не открывает базу, даже если задан путь. Проверка доверенных прокси, лимиты входа и привязка сессии к IP от GeoIP не зависят.
+`AuthPlugin::core()` does not open a database without `GeoIpPlugin`, even if a path is specified. Trusted proxy checks, login limits, and binding a session to an IP do not depend on GeoIP.
 
-`SVOD_GEOIP_DATABASE_PATH` указывает на локальную базу City в формате MMDB. Без файла по этому пути запуск завершится ошибкой. Если переменная не задана, определение места отключено. `GET /api/v1/me` возвращает `sessionLocation` на момент входа, журнал `/api/v1/admin/users/{id}/logins` показывает `location` по текущей базе. Для внутренних и неизвестных адресов полей нет. За обратным прокси перечислите его IP-адреса через запятую в `SVOD_TRUSTED_PROXIES`. Без доверенного прокси учитывается только адрес TCP-соединения.
+`SVOD_GEOIP_DATABASE_PATH` points to a local City database in MMDB format. If the file at this path is missing, startup fails. If the variable is unset, location lookup is disabled. `GET /api/v1/me` returns `sessionLocation` as of login; the `/api/v1/admin/users/{id}/logins` log shows `location` based on the current database. These fields are omitted for internal and unknown addresses. Behind a reverse proxy, list its IP addresses, comma-separated, in `SVOD_TRUSTED_PROXIES`. Without a trusted proxy, only the TCP connection address is used.

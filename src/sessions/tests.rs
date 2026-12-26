@@ -150,10 +150,28 @@ fn security_changes_invalidate_an_inflight_login_and_live_sessions() -> anyhow::
         let first = sessions.policy.token(&jar, &headers)?.ok_or_else(|| anyhow::anyhow!("no cookie"))?.to_owned();
         let rotated = sessions.establish(jar, &headers, client, user, "local", 0).await?;
         assert!(sessions.lookup(&first,client,&headers,true).await?.is_none());
-        let current = sessions.policy.token(&rotated,&headers)?.ok_or_else(||anyhow::anyhow!("missing rotated cookie"))?;
-        assert_eq!(sessions.lookup(current,client,&headers,true).await?.map(|s| s.user_id), Some(user));
+        let token = sessions.policy.token(&rotated,&headers)?.ok_or_else(||anyhow::anyhow!("missing rotated cookie"))?;
+        let row = sessions.lookup(token,client,&headers,true).await?
+            .ok_or_else(|| anyhow::anyhow!("missing rotated session"))?;
+        assert_eq!(row.user_id, user);
+        let current = Current { id: row.id, user_id: row.user_id, location: None };
+        assert!(sessions.is_active(&current).await?);
+        let other_user = Current { user_id: Uuid::new_v4(), ..current.clone() };
+        assert!(!sessions.is_active(&other_user).await?);
+
+        sql_query("UPDATE auth_sessions SET expires_at=now()+interval '1 minute',absolute_at=now() WHERE id=$1")
+            .bind::<SqlUuid,_>(current.id).execute(&mut *pool.get().await?).await?;
+        assert!(!sessions.is_active(&current).await?);
+        sql_query("UPDATE auth_sessions SET expires_at=now(),absolute_at=NULL WHERE id=$1")
+            .bind::<SqlUuid,_>(current.id).execute(&mut *pool.get().await?).await?;
+        assert!(!sessions.is_active(&current).await?);
+        sql_query("UPDATE auth_sessions SET expires_at=now()+interval '1 minute' WHERE id=$1")
+            .bind::<SqlUuid,_>(current.id).execute(&mut *pool.get().await?).await?;
+        assert!(sessions.is_active(&current).await?);
+
         sessions.pool.get().await?.batch_execute("UPDATE local_users SET active=false; UPDATE local_users SET active=true").await?;
-        assert!(sessions.lookup(current,client,&headers,true).await?.is_none());
+        assert!(sessions.lookup(token,client,&headers,true).await?.is_none());
+        assert!(!sessions.is_active(&current).await?);
         assert!(matches!(sessions.establish(CookieJar::new(), &headers, client, user, "local", 0).await, Err(AppError::Unauthorized)));
         let mut db = pool.get().await?;
         db.batch_execute("INSERT INTO user_totp (username,secret,enabled) VALUES ('operator','test',true);

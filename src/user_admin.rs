@@ -1,6 +1,5 @@
-//! Управление локальными пользователями (admin): список, создание, изменение
-//! роли/активности, смена пароля, удаление. Дополняют вход по логину/паролю
-//! (break-glass, когда ЕЛК недоступен). username = identity (created_by).
+//! An administrator manages local users, roles, and passwords. A local account provides a way to
+//! restore access if the OIDC provider is unavailable. The `created_by` field stores the login.
 use crate::AuthCtx;
 use axum::{
     Json,
@@ -12,8 +11,8 @@ use uuid::Uuid;
 
 use crate::dto::{
     CreateOidcRoleGrantRequest, CreateTokenRequest, CreateUserRequest, LocalUserView,
-    LoginEventView, OidcRoleGrantView, RegistrationTokenView, SetPasswordRequest,
-    UpdateUserRequest,
+    LoginEventView, OidcRoleGrantView, RegistrationTokenStatus, RegistrationTokenView,
+    SetPasswordRequest, UpdateUserRequest,
 };
 use crate::store::{
     LocalUser, LocalUserNew, LoginEvent, OidcRoleGrant, OidcRoleGrantNew, RegistrationToken,
@@ -45,9 +44,9 @@ fn view(u: LocalUser) -> LocalUserView {
     view_with_login(u, None)
 }
 
-/// То же, но с последним успешным входом. Отдельная функция, потому что при
-/// создании и правке пользователя входа ещё/уже нет смысла искать — сведения
-/// нужны только списку.
+/// Same, but includes the last successful login. This is a separate function because there is no
+/// need to look up login details when creating or editing a user; they are only needed for the
+/// list.
 fn view_with_login(u: LocalUser, last: Option<&LoginEvent>) -> LocalUserView {
     LocalUserView {
         id: u.id,
@@ -65,14 +64,14 @@ fn view_with_login(u: LocalUser, last: Option<&LoginEvent>) -> LocalUserView {
     }
 }
 
-/// Валидная назначаемая роль (не гость) → машинный ключ.
+/// Valid assignable role (not guest) → machine key.
 pub fn valid_role(model: Option<&svod_kernel::authz::RoleModel>, s: &str) -> ApiResult<String> {
-    // Состав ролей объявляет проект — сверяем с ЕГО моделью, а не с перечислением.
-    // Модель приходит из реестра служб приложения (раньше — из глобала).
-    let invalid = || AppError::BadRequest("Недопустимая роль".into());
+    // The project declares its role set, so check against its model, not an enum. The model comes
+    // from the application's service registry (previously, from a global).
+    let invalid = || AppError::BadRequest("Invalid role".into());
     let model = model.ok_or_else(invalid)?;
     let id = s.trim();
-    // Сохраняем точный ключ продукта и прежний ввод «Admin» для роли «admin».
+    // Preserve the exact product key and the previous input, “Admin”, for the “admin” role.
     let role = model.role(id).or_else(|| model.role(&id.to_lowercase()));
     role.filter(|r| model.assignable(r.id))
         .map(|r| r.id.to_string())
@@ -83,7 +82,7 @@ fn keeps_admin(model: Option<&svod_kernel::authz::RoleModel>, role: &str, active
     active && model.is_some_and(|m| m.has_cap(role, svod_kernel::authz::caps::ADMIN))
 }
 
-/// Нормализация логина: нижний регистр, латиница/цифры/`._-@`.
+/// Normalize the login: lowercase, Latin letters/digits/`._-@`.
 pub fn norm_username(s: &str) -> ApiResult<String> {
     let u = s.trim().to_lowercase();
     if u.is_empty()
@@ -92,7 +91,7 @@ pub fn norm_username(s: &str) -> ApiResult<String> {
             .all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
     {
         return Err(AppError::BadRequest(
-            "Логин: латинские буквы, цифры и символы . _ - @".into(),
+            "Username: Latin letters, digits, and . _ - @".into(),
         ));
     }
     Ok(u)
@@ -100,7 +99,7 @@ pub fn norm_username(s: &str) -> ApiResult<String> {
 
 #[utoipa::path(
     get, path = "/api/v1/admin/users", tag = "setup",
-    description = "Список локальных пользователей (admin).",
+    description = "List local users (admin).",
     responses((status = 200, body = [LocalUserView]), (status = 401), (status = 403))
 )]
 pub async fn list_users(
@@ -123,7 +122,7 @@ pub async fn list_users(
 
 #[utoipa::path(
     post, path = "/api/v1/admin/users", tag = "setup",
-    description = "Создать локального пользователя с начальным паролем (admin).",
+    description = "Create a local user with an initial password (admin).",
     request_body = CreateUserRequest,
     responses((status = 201, body = LocalUserView), (status = 400), (status = 401), (status = 403), (status = 409))
 )]
@@ -136,7 +135,7 @@ pub async fn create_user(
     let username = norm_username(&req.username)?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
-        return Err(AppError::BadRequest("Имя обязательно".into()));
+        return Err(AppError::BadRequest("Name is required".into()));
     }
     let role = valid_role(user.model.as_deref(), &req.role)?;
     let password_hash = crate::PasswordPolicy::for_new_user(&cx, req.password).await?;
@@ -165,14 +164,14 @@ pub async fn create_user(
         .await
     {
         // The account already exists; returning a creation error would encourage an invalid retry.
-        tracing::error!(%error, "Не удалось опубликовать user.created");
+        tracing::error!(%error, "Failed to publish user.created");
     }
     Ok((StatusCode::CREATED, Json(view(created))))
 }
 
 #[utoipa::path(
     patch, path = "/api/v1/admin/users/{id}", tag = "setup",
-    description = "Изменить имя/роль/активность локального пользователя (admin).",
+    description = "Update a local user's name, role, or active status (admin).",
     params(("id" = Uuid, Path,)),
     request_body = UpdateUserRequest,
     responses((status = 200, body = LocalUserView), (status = 400), (status = 401), (status = 403), (status = 404))
@@ -186,7 +185,7 @@ pub async fn update_user(
     require_admin(&user)?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
-        return Err(AppError::BadRequest("Имя обязательно".into()));
+        return Err(AppError::BadRequest("Name is required".into()));
     }
     let role = valid_role(user.model.as_deref(), &req.role)?;
     let users = cx.users.list_local_users().await?;
@@ -195,13 +194,13 @@ pub async fn update_user(
         .find(|u| u.id == id)
         .ok_or(AppError::NotFound)?
         .clone();
-    // Защита от самоблокировки: нельзя снять с себя админа или деактивировать себя.
+    // Prevent self-lockout: users cannot remove their own admin role or deactivate themselves.
     if target.username == user.sub && !keeps_admin(user.model.as_deref(), &role, req.active) {
         return Err(AppError::BadRequest(
-            "Нельзя снять роль администратора или деактивировать собственную учётную запись".into(),
+            "Cannot remove the administrator role or deactivate your own account".into(),
         ));
     }
-    // Смена логина: нормализуем, проверяем уникальность, переносим ссылки владения.
+    // Change the login: normalize it, check uniqueness, and transfer ownership references.
     let new_username = match &req.username {
         Some(u) => norm_username(u)?,
         None => target.username.clone(),
@@ -211,9 +210,9 @@ pub async fn update_user(
             .iter()
             .any(|x| x.id != id && x.username == new_username)
     {
-        return Err(AppError::BadRequest("Такой логин уже занят".into()));
+        return Err(AppError::BadRequest("Username is already taken".into()));
     }
-    // Почта: отсутствует — не трогаем; пустая — очищаем; иначе — ставим (в нижнем регистре).
+    // Email: omitted means leave unchanged; empty means clear; otherwise, set it (lowercase).
     let email = match &req.email {
         Some(e) => {
             let t = e.trim().to_lowercase();
@@ -234,10 +233,10 @@ pub async fn update_user(
         )
         .await;
     }
-    // Личность в API-токенах — снимок на момент создания, и он не следил за
-    // учёткой: после переименования `/me` по токену показывал прежний логин, а
-    // после смены роли понижённый администратор сохранял прежние права, пока
-    // ходил токеном. Обновляем снимок по стабильному uid при любом изменении.
+    // API tokens store an identity snapshot from creation and did not track the account: after a
+    // rename, `/me` with the token showed the old login, and after a role change, a demoted
+    // administrator retained their old permissions while using the token. Update the snapshot by
+    // stable uid on every change.
     match cx
         .api_tokens
         .refresh_api_token_owner(
@@ -248,17 +247,17 @@ pub async fn update_user(
         )
         .await
     {
-        Ok(n) if n > 0 => tracing::info!("обновлён снимок личности в {n} API-токенах"),
+        Ok(n) if n > 0 => tracing::info!("updated identity snapshot in {n} API tokens"),
         Ok(_) => {}
-        Err(e) => tracing::warn!("снимок личности в API-токенах не обновлён: {e}"),
+        Err(e) => tracing::warn!("identity snapshot not updated in API tokens: {e}"),
     }
-    // Live-обновление: админам — перерисовать список, затронутому пользователю
-    // (по логину в code) — перечитать /me, если сменили роль/активность.
+    // Live update: tell admins to redraw the list; tell the affected user (matched by login in
+    // code) to reload /me if the role or active status changed.
     notify_user_changed(&cx, &updated.username, &user);
     Ok(Json(view(updated)))
 }
 
-/// Публикует событие «пользователь изменён» в шину live-обновлений.
+/// Publish a “user changed” event to the live update bus.
 fn notify_user_changed(cx: &AuthCtx, username: &str, actor: &AuthUser) {
     svod_kernel::events::publish(
         &cx.platform,
@@ -273,7 +272,7 @@ fn notify_user_changed(cx: &AuthCtx, username: &str, actor: &AuthUser) {
 
 #[utoipa::path(
     get, path = "/api/v1/admin/users/{id}/logins", tag = "setup",
-    description = "Журнал входов пользователя (браузер/ОС/IP/метод/успех), свежие сначала. Admin.",
+    description = "User login history (browser/OS/IP/method/success), newest first. Admin.",
     params(("id" = Uuid, Path,)),
     responses((status = 200, body = [LoginEventView]), (status = 401), (status = 403), (status = 404))
 )]
@@ -310,7 +309,7 @@ pub async fn user_logins(
 
 #[utoipa::path(
     post, path = "/api/v1/admin/users/{id}/totp-reset", tag = "setup",
-    description = "Сбросить (отключить) двухфакторную аутентификацию пользователя (admin).",
+    description = "Reset (disable) a user's two-factor authentication (admin).",
     params(("id" = Uuid, Path,)),
     responses((status = 204), (status = 401), (status = 403), (status = 404))
 )]
@@ -333,7 +332,7 @@ pub async fn reset_user_totp(
 
 #[utoipa::path(
     post, path = "/api/v1/admin/users/{id}/password", tag = "setup",
-    description = "Сменить пароль локального пользователя (admin).",
+    description = "Change a local user's password (admin).",
     params(("id" = Uuid, Path,)),
     request_body = SetPasswordRequest,
     responses((status = 204), (status = 400), (status = 401), (status = 403), (status = 404))
@@ -349,14 +348,14 @@ pub async fn set_password(
     let storage = cx.platform.require::<svod_kernel::storage::Storage>();
     let pool = storage
         .pool()
-        .ok_or_else(|| AppError::NotConfigured("Требуется PostgreSQL".into()))?;
+        .ok_or_else(|| AppError::NotConfigured("PostgreSQL is required".into()))?;
     policy.change(pool, id, None, req.password).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
     delete, path = "/api/v1/admin/users/{id}", tag = "setup",
-    description = "Удалить локального пользователя (admin).",
+    description = "Delete a local user (admin).",
     params(("id" = Uuid, Path,)),
     responses((status = 204), (status = 400), (status = 401), (status = 403), (status = 404))
 )]
@@ -372,12 +371,12 @@ pub async fn delete_user(
         .await?
         .into_iter()
         .find(|u| u.id == id);
-    // Нельзя удалить самого себя (защита от самоблокировки).
+    // Do not allow users to delete themselves (prevent self-lockout).
     if let Some(u) = &target
         && u.username == user.sub
     {
         return Err(AppError::BadRequest(
-            "Нельзя удалить собственную учётную запись".into(),
+            "Cannot delete your own account".into(),
         ));
     }
     if cx.users.delete_local_user(id).await? {
@@ -390,19 +389,19 @@ pub async fn delete_user(
     }
 }
 
-/// Случайный токен ссылки регистрации (256 бит энтропии из двух UUID v4).
+/// Random registration link token (256 bits of entropy from two UUID v4 values).
 pub fn gen_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-/// Представление ссылки регистрации со статусом (active/used/expired).
+/// Registration link representation with status (active/used/expired).
 pub fn token_view(t: RegistrationToken) -> RegistrationTokenView {
     let status = if t.used_at.is_some() {
-        "used"
+        RegistrationTokenStatus::Used
     } else if t.expires_at <= Timestamp::now() {
-        "expired"
+        RegistrationTokenStatus::Expired
     } else {
-        "active"
+        RegistrationTokenStatus::Active
     };
     RegistrationTokenView {
         id: t.id,
@@ -412,14 +411,14 @@ pub fn token_view(t: RegistrationToken) -> RegistrationTokenView {
         expires_at: utc_rfc3339(t.expires_at),
         created_at: utc_rfc3339(t.created_at),
         created_by: t.created_by,
-        status: status.to_string(),
+        status,
         used_by: t.used_by,
     }
 }
 
 #[utoipa::path(
     get, path = "/api/v1/admin/registration-tokens", tag = "setup",
-    description = "Список ссылок регистрации (admin).",
+    description = "List registration links (admin).",
     responses((status = 200, body = [RegistrationTokenView]), (status = 401), (status = 403))
 )]
 pub async fn list_tokens(
@@ -433,7 +432,7 @@ pub async fn list_tokens(
 
 #[utoipa::path(
     post, path = "/api/v1/admin/registration-tokens", tag = "setup",
-    description = "Создать одноразовую ссылку регистрации с ролью (admin).",
+    description = "Create a one-time registration link with a role (admin).",
     request_body = CreateTokenRequest,
     responses((status = 201, body = RegistrationTokenView), (status = 400), (status = 401), (status = 403))
 )]
@@ -465,7 +464,7 @@ pub async fn create_token(
 
 #[utoipa::path(
     delete, path = "/api/v1/admin/registration-tokens/{id}", tag = "setup",
-    description = "Отозвать ссылку регистрации (admin).",
+    description = "Revoke a registration link (admin).",
     params(("id" = Uuid, Path,)),
     responses((status = 204), (status = 401), (status = 403), (status = 404))
 )]
@@ -502,7 +501,7 @@ pub fn grant_view(g: OidcRoleGrant) -> OidcRoleGrantView {
 
 #[utoipa::path(
     get, path = "/api/v1/admin/oidc-role-grants", tag = "setup",
-    description = "Список предназначенных ролей ЕЛК «логин → роль» (admin).",
+    description = "List preassigned roles in the OIDC, “login → role” (admin).",
     responses((status = 200, body = [OidcRoleGrantView]), (status = 401), (status = 403))
 )]
 pub async fn list_oidc_grants(
@@ -516,7 +515,7 @@ pub async fn list_oidc_grants(
 
 #[utoipa::path(
     post, path = "/api/v1/admin/oidc-role-grants", tag = "setup",
-    description = "Заранее назначить роль будущему пользователю ЕЛК по логину (admin).",
+    description = "Preassign a role to a future OIDC user by login (admin).",
     request_body = CreateOidcRoleGrantRequest,
     responses((status = 201, body = OidcRoleGrantView), (status = 400), (status = 401), (status = 403), (status = 409))
 )]
@@ -528,8 +527,8 @@ pub async fn create_oidc_grant(
     require_admin(&user)?;
     let username = norm_username(&req.username)?;
     let role = valid_role(user.model.as_deref(), &req.role)?;
-    // Правило применяется только к НОВЫМ пользователям ЕЛК. Если такой логин уже
-    // есть — роль назначается в списке пользователей, а правило не сработает.
+    // This rule applies only to NEW OIDC users. If a user with that login already exists, assign
+    // the role in the user list; the rule will not apply.
     if cx
         .users
         .list_local_users()
@@ -538,7 +537,7 @@ pub async fn create_oidc_grant(
         .any(|u| u.username == username)
     {
         return Err(AppError::Conflict(
-            "Пользователь с таким логином уже есть — назначьте роль в списке пользователей".into(),
+            "A user with this username already exists — assign a role in the user list".into(),
         ));
     }
     if cx
@@ -549,7 +548,7 @@ pub async fn create_oidc_grant(
         .any(|g| g.username == username && g.applied_at.is_none())
     {
         return Err(AppError::Conflict(
-            "Для этого логина уже задана предназначенная роль".into(),
+            "A role is already assigned to this username".into(),
         ));
     }
     let note = req
@@ -570,7 +569,7 @@ pub async fn create_oidc_grant(
 
 #[utoipa::path(
     delete, path = "/api/v1/admin/oidc-role-grants/{id}", tag = "setup",
-    description = "Удалить предназначенную роль ЕЛК (admin).",
+    description = "Delete a preassigned OIDC role (admin).",
     params(("id" = Uuid, Path,)),
     responses((status = 204), (status = 401), (status = 403), (status = 404))
 )]
@@ -593,34 +592,34 @@ mod tests {
 
     #[test]
     fn validation() -> ApiResult<()> {
-        // Состав ролей объявляет проект — тест плагина заводит свой минимальный.
+        // The project declares its role set; the plugin test defines its own minimal set.
         use svod_kernel::authz::{RoleDef, RoleModel};
         let model = RoleModel {
             roles: vec![
                 RoleDef {
                     id: "guest",
-                    label_ru: "Гость",
+                    label_ru: "Guest",
                     label_en: "Guest",
                     caps: &[],
                     clearance: 0,
                 },
                 RoleDef {
                     id: "reader",
-                    label_ru: "Читатель",
+                    label_ru: "Reader",
                     label_en: "Reader",
                     caps: &[],
                     clearance: 1,
                 },
                 RoleDef {
                     id: "author",
-                    label_ru: "Автор",
+                    label_ru: "Author",
                     label_en: "Author",
                     caps: &[],
                     clearance: 2,
                 },
                 RoleDef {
                     id: "admin",
-                    label_ru: "Администратор",
+                    label_ru: "Administrator",
                     label_en: "Admin",
                     caps: &[],
                     clearance: 3,
@@ -634,7 +633,7 @@ mod tests {
         assert!(norm_username("").is_err());
         assert_eq!(valid_role(Some(&model), "author")?, "author");
         assert_eq!(valid_role(Some(&model), "Admin")?, "admin");
-        assert!(valid_role(Some(&model), "guest").is_err()); // гость не назначается
+        assert!(valid_role(Some(&model), "guest").is_err()); // Guest cannot be assigned.
         assert!(valid_role(Some(&model), "whatever").is_err());
         let mut model = model;
         model.roles[2].id = "dept.Operator";

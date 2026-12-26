@@ -20,9 +20,13 @@ use utoipa::ToSchema;
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLocation {
+    #[schema(required = true)]
     pub country_code: Option<String>,
+    #[schema(required = true)]
     pub country: Option<String>,
+    #[schema(required = true)]
     pub region: Option<String>,
+    #[schema(required = true)]
     pub city: Option<String>,
 }
 
@@ -39,7 +43,7 @@ impl Plugin for GeoIpPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "auth-geoip",
-            name: "Локальная геолокация сессий",
+            name: "Local session geolocation",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: &[PluginDep {
@@ -75,7 +79,7 @@ async fn install(platform: &mut Platform) -> Result<()> {
     Ok(())
 }
 
-// IP нужен лимитам и привязке сессий даже без базы геолокации.
+// IP is needed for rate limits and session binding, even without a geolocation database.
 pub(crate) struct TrustedProxies {
     trusted: Vec<IpAddr>,
 }

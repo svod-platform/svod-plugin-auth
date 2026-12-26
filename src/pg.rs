@@ -1,10 +1,9 @@
-//! Хранение учётных данных: локальные пользователи, журнал входов, TOTP,
-//! приглашения на регистрацию, роли из ЕЛК. Свои таблицы, свои запросы.
+//! Credential storage: local users, login history, TOTP, registration invitations, and role
+//! assignments for OIDC login.
 //!
-//! Кто такие пользователи и как они входят — знание плагина входа. Другой
-//! проект может опираться только на внешнего провайдера и не иметь локальных
-//! учёток вовсе. Раньше строки и запросы жили в общем репозитории продукта
-//! вместе с двенадцатью чужими портами.
+//! Knowledge of users and how they sign in belongs to the login plugin. Another project may rely
+//! exclusively on an external provider and have no local accounts at all. Previously, the queries
+//! and strings lived in the product's shared repository alongside twelve unrelated ports.
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -300,8 +299,8 @@ impl From<OidcGrantRow> for OidcRoleGrant {
     }
 }
 
-/// Строка журнала входов. `created_at` опущен — заполняется БД (DEFAULT now())
-/// и используется только для сортировки; наружу отдаётся `occurred_at`.
+/// A login history row. `created_at` is omitted; the database sets it (`DEFAULT now()`) and it is
+/// used only for sorting. `occurred_at` is returned externally.
 #[derive(Queryable, Selectable, Insertable)]
 #[diesel(table_name = user_login_events, check_for_backend(diesel::pg::Pg))]
 struct LoginEventRow {
@@ -348,7 +347,7 @@ impl From<LoginEventRow> for LoginEvent {
     }
 }
 
-/// Учётные данные в Postgres.
+/// Credentials in Postgres.
 pub struct PgAuth {
     pool: PgPool,
 }
@@ -395,8 +394,7 @@ impl UserRepo for PgAuth {
                 })
             })
         };
-        // Только локальные (с паролем) — ЕЛК-пользователи по паролю не входят.
-        // 1) Точное совпадение по логину.
+        // OIDC users have no local password. 1) Exact match by login.
         let by_name: Option<LocalUserRow> = local_users::table
             .filter(local_users::username.eq(login))
             .filter(local_users::source.eq("local"))
@@ -408,7 +406,7 @@ impl UserRepo for PgAuth {
         if by_name.is_some() {
             return Ok(to_auth(by_name));
         }
-        // 2) Вход по почте (без учёта регистра; почта хранится в нижнем регистре).
+        // 2) Match by email (case-insensitive; email is stored in lowercase).
         let login_lc = login.trim().to_lowercase();
         if login_lc.is_empty() {
             return Ok(None);
@@ -457,7 +455,7 @@ impl UserRepo for PgAuth {
                 diesel::result::Error::DatabaseError(
                     diesel::result::DatabaseErrorKind::UniqueViolation,
                     _,
-                ) => AppError::Conflict("Пользователь с таким логином уже существует".into()),
+                ) => AppError::Conflict("A user with this username already exists".into()),
                 other => internal(other),
             })?;
         Ok(LocalUser::from(created))
@@ -546,10 +544,9 @@ impl LoginEventRepo for PgAuth {
 
     async fn last_successful_logins(&self) -> ApiResult<HashMap<String, LoginEvent>> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        // DISTINCT ON отдаёт первую строку в каждой группе — при такой
-        // сортировке это и есть самый свежий успешный вход. Порядок в
-        // ORDER BY обязан начинаться с поля группировки, иначе Postgres
-        // отвергнет запрос.
+        // `DISTINCT ON` returns the first row in each group; with this ordering, that is the most
+        // recent successful login. `ORDER BY` must start with the grouping field, or Postgres will
+        // reject the query.
         let rows: Vec<LoginEventRow> = user_login_events::table
             .filter(user_login_events::success.eq(true))
             .distinct_on(user_login_events::username)
@@ -734,7 +731,7 @@ impl RegistrationRepo for PgAuth {
         used_by: &str,
     ) -> ApiResult<Option<String>> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        // Атомарно: помечаем использованным только если ещё не использован и не истёк.
+        // Atomic: mark as used only if it has not already been used and has not expired.
         let role: Option<String> = diesel::update(
             registration_tokens::table
                 .filter(registration_tokens::token.eq(token))
@@ -948,10 +945,10 @@ impl ApiTokenRepo for PgAuth {
     }
 }
 
-/// Учётные данные в памяти (демо и тесты).
+/// In-memory credentials (demo and tests).
 #[derive(Default)]
 pub struct MemAuth {
-    /// Локальные пользователи: (запись, хэш пароля).
+    /// Local users: (record, password hash).
     local_users: RwLock<Vec<(LocalUser, String)>>,
     reg_tokens: RwLock<Vec<RegistrationToken>>,
     oidc_grants: RwLock<Vec<OidcRoleGrant>>,
@@ -959,7 +956,7 @@ pub struct MemAuth {
     token_objects: RwLock<std::collections::HashSet<(Uuid, Uuid)>>,
     login_events: RwLock<Vec<LoginEvent>>,
     totp: RwLock<Vec<UserTotp>>,
-    /// Резервные коды: (логин, sha256-хэш, погашен?).
+    /// Recovery codes: (login, sha256 hash, redeemed?).
     recovery: RwLock<Vec<(String, String, bool)>>,
 }
 
@@ -993,8 +990,8 @@ impl UserRepo for MemAuth {
     async fn find_local_user_auth(&self, login: &str) -> ApiResult<Option<LocalUserAuth>> {
         let g = self.local_users.read().map_err(internal)?;
         let login_lc = login.trim().to_lowercase();
-        // ЕЛК-пользователи (source=oidc, без пароля) по паролю не входят.
-        // Сначала точный логин, затем почта (без учёта регистра).
+        // Password login is unavailable for records with `source=oidc`. Try exact login first, then
+        // email (case-insensitive).
         let found = g
             .iter()
             .find(|(u, hash)| u.username == login && u.source == "local" && !hash.is_empty())
@@ -1034,7 +1031,7 @@ impl UserRepo for MemAuth {
         let mut g = self.local_users.write().map_err(internal)?;
         if g.iter().any(|(e, _)| e.username == u.username) {
             return Err(AppError::Conflict(
-                "Пользователь с таким логином уже существует".into(),
+                "A user with this username already exists".into(),
             ));
         }
         let rec = LocalUser {
@@ -1360,8 +1357,8 @@ impl ApiTokenRepo for MemAuth {
             .filter(|t| t.user_id == user_id)
             .cloned()
             .collect();
-        // Свежие первыми. sort_by_key с Reverse, а не sort_by: clippy прав,
-        // ключ здесь один и сравнение лишнее.
+        // Newest first. Use sort_by_key with Reverse, not sort_by: clippy is right; there is only
+        // one key here, so comparing more is unnecessary.
         v.sort_by_key(|x| std::cmp::Reverse(x.created_at));
         Ok(v)
     }
@@ -1439,25 +1436,24 @@ impl ApiTokenRepo for MemAuth {
     }
 }
 
-/// Демо-набор локальных пользователей для наполнения админ-панели «Пользователи»
-/// в демо-режиме (без него список пуст). Разные роли и оба источника (local/ЕЛК),
-/// один заблокированный — чтобы фильтры списка были осмысленны. Пароль пустой:
-/// `find_local_user_auth` пропускает записи с пустым хэшем.
+/// Demo set of local users for populating the Users admin panel in demo mode (otherwise the list is
+/// empty). Includes different roles and both sources (local/oidc), plus one blocked user, so the
+/// list filters are meaningful. Passwords are empty: `find_local_user_auth` skips records with an
+/// empty hash.
 ///
-/// `rustfmt::skip`: строки с кириллицей разные версии rustfmt считают по-разному
-/// (ширина юникода) и переносят в противоположные стороны — фиксируем вручную.
+/// Keep the demo accounts aligned so roles, account status and authentication methods are easy to
+/// compare.
 #[rustfmt::skip]
 fn demo_local_users() -> Vec<(LocalUser, String)> {
     let now = Timestamp::now();
-    // Почта выводится из логина ({username}@hse.ru) — так строки ниже короткие и
-    // rustfmt держит их в одну строку независимо от версии.
+    // For demo records, the email address is generated from the username.
     let mk = |username: &str, name: &str, role: &str, source: &str, active: bool, days_ago: i64| {
         (
             LocalUser {
                 id: Uuid::new_v4(),
                 username: username.into(),
                 name: name.into(),
-                email: Some(format!("{username}@hse.ru")),
+                email: Some(format!("{username}@example.org")),
                 role: role.into(),
                 active,
                 created_at: now - SignedDuration::from_hours(days_ago * 24),
@@ -1470,21 +1466,21 @@ fn demo_local_users() -> Vec<(LocalUser, String)> {
         )
     };
     vec![
-        mk("admin", "Администратор", "admin", "local", true, 120),
-        mk("m.koroleva", "М. В. Королёва", "moderator", "local", true, 90),
-        mk("d.orlov", "Д. П. Орлов", "author", "local", true, 80),
-        mk("i.lebedev", "И. С. Лебедев", "author", "oidc", true, 60),
-        mk("p.vasilev", "П. Р. Васильев", "author", "oidc", true, 45),
-        mk("e.sokolova", "Е. А. Соколова", "reader", "oidc", true, 30),
-        mk("n.zaitsev", "Н. К. Зайцев", "reader", "local", false, 15),
+        mk("admin", "Administrator", "admin", "local", true, 120),
+        mk("m.koroleva", "M. V. Koroleva", "moderator", "local", true, 90),
+        mk("d.orlov", "D. P. Orlov", "author", "local", true, 80),
+        mk("i.lebedev", "I. S. Lebedev", "author", "oidc", true, 60),
+        mk("p.vasilev", "P. R. Vasiliev", "author", "oidc", true, 45),
+        mk("e.sokolova", "E. A. Sokolova", "reader", "oidc", true, 30),
+        mk("n.zaitsev", "N. K. Zaitsev", "reader", "local", false, 15),
     ]
 }
 
-/// Зарегистрировать порты входа под выбранное хранилище.
+/// Register the entry ports for the selected storage.
 ///
-/// Пять портов закрывает один объект: у них общая область согласованности —
-/// учётка, её второй фактор, её журнал входов и её роль из ЕЛК.
-/// Роль по умолчанию для новых пользователей — из модели ролей приложения.
+/// One object implements five ports: they share a consistency boundary—the account, its second
+/// factor, its sign-in log, and its role from the OIDC provider. New users get the default role
+/// from the application's role model.
 pub(crate) fn default_role(platform: &svod_kernel::platform::Platform) -> String {
     platform
         .get::<svod_kernel::authz::RoleModel>()

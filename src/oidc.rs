@@ -1,25 +1,37 @@
-//! OIDC-клиент (Keycloak): Authorization Code + PKCE, реализован вручную поверх
-//! reqwest + jsonwebtoken. После валидации id_token claims маппятся в `AuthUser`,
-//! выдаётся наша session-cookie (тот же шов, что у локального входа).
+//! OIDC client (Keycloak): Authorization Code + PKCE, implemented manually over reqwest +
+//! jsonwebtoken. After validating id_token claims, map them to `AuthUser` and issue our
+//! session-cookie (the same seam used by local sign-in).
 //!
-//! Поток: `GET /auth/oidc/login` → редирект на Keycloak (PKCE/state/nonce в
-//! подписанной tx-cookie) → Keycloak → `GET /auth/oidc/callback` → обмен кода,
-//! валидация id_token (подпись по JWKS, iss/aud/exp/nonce) → session-cookie → SPA.
-/// Настройки OIDC-клиента (Keycloak). Все обязательны при включении.
-#[derive(Debug, Clone)]
+//! Flow: `GET /auth/oidc/login` → redirect to Keycloak (PKCE/state/nonce in a signed tx-cookie) →
+//! Keycloak → `GET /auth/oidc/callback` → exchange code, validate id_token (signature via JWKS,
+//! iss/aud/exp/nonce) → session-cookie → SPA.
+/// OIDC client settings (Keycloak). All are required when enabled.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcConfig {
-    /// URL realm-а: http://localhost:8081/realms/airegistry
+    /// OIDC realm URL, for example `https://id.example.org/realms/service`.
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
-    /// Куда Keycloak вернёт код: .../api/v1/auth/oidc/callback
+    /// Where Keycloak sends the code: .../api/v1/auth/oidc/callback
     pub redirect_uri: String,
-    /// Куда увести браузер после успешного входа (SPA).
+    /// Where to redirect the browser after successful sign-in (SPA).
     pub post_login_url: String,
 }
 
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("post_login_url", &self.post_login_url)
+            .finish_non_exhaustive()
+    }
+}
+
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -34,6 +46,52 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use svod_kernel::AppState;
+pub use uuid::Uuid as ProviderRevision;
+
+pub enum ProviderConfig {
+    Unchanged,
+    Changed {
+        revision: ProviderRevision,
+        config: OidcConfig,
+    },
+}
+
+#[async_trait::async_trait]
+pub trait ConfigSource: Send + Sync {
+    async fn current(&self, known: Option<ProviderRevision>) -> Option<ProviderConfig>;
+}
+svod_kernel::port!(dyn ConfigSource, "OidcConfigSource");
+
+impl OidcConfig {
+    pub fn from_provider_settings(value: &serde_json::Value) -> Result<Self, &'static str> {
+        let mut cfg = Self::deserialize(value).map_err(|_| "invalid OIDC settings")?;
+        if cfg.client_secret.ends_with('\n') {
+            cfg.client_secret.pop();
+            if cfg.client_secret.ends_with('\r') {
+                cfg.client_secret.pop();
+            }
+        }
+        let issuer = https_url(&cfg.issuer).ok_or("OIDC issuer must be an HTTPS URL")?;
+        let redirect = https_url(&cfg.redirect_uri).ok_or("OIDC callback must be an HTTPS URL")?;
+        if issuer.query().is_some()
+            || redirect.query().is_some()
+            || redirect.path() != "/api/v1/auth/oidc/callback"
+            || https_url(&cfg.post_login_url).is_none()
+            || cfg.client_id.trim().is_empty()
+            || cfg.client_secret.trim().is_empty()
+        {
+            return Err("invalid OIDC issuer, client credentials or redirect URLs");
+        }
+        Ok(cfg)
+    }
+
+    pub async fn check_provider(&self) -> Result<(), &'static str> {
+        discover(self, true)
+            .await
+            .map(|_| ())
+            .ok_or(DISCOVERY_FAILED)
+    }
+}
 
 pub(crate) mod managed;
 
@@ -56,16 +114,16 @@ pub(crate) fn routes() -> axum::Router<AppState> {
 
 const TX_COOKIE: &str = "oidc_tx";
 const TX_PATH: &str = "/api/v1/auth/oidc";
-/// id_token хранится для end-session (id_token_hint при выходе).
+/// id_token is stored for end-session (id_token_hint on sign-out).
 const ID_COOKIE: &str = "oidc_id";
 const ID_PATH: &str = "/api/v1/auth";
-/// Метка выхода: случайный state, с которым ЕЛК вернёт браузер после
-/// завершения своей сессии. Лежит в куке на пути колбэка — колбэк по ней
-/// отличает возврат после выхода от входа.
+/// Random `state` distinguishes a return from the provider after sign-out from a new sign-in. It is
+/// stored in a cookie scoped to the callback path.
 const LOGOUT_COOKIE: &str = "oidc_logout";
 
 struct Runtime {
     cfg: OidcConfig,
+    revision: Option<ProviderRevision>,
     auth_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
@@ -75,11 +133,13 @@ struct Runtime {
     jwks: RwLock<Option<KeyCache>>,
 }
 
-// RwLock+Arc (не OnceLock): Runtime переинициализируется на лету при сохранении
-// настроек ЕЛК в админке (DB + env-override) с повторным discovery. Читатели
-// берут owned Arc и держат его через .await (lock сразу отпускается).
+// RwLock+Arc (not OnceLock): Runtime is reinitialized on the fly when OIDC settings are saved in
+// the admin UI (DB + env-override), with discovery run again. Readers get an owned Arc and hold it
+// across .await (the lock is released immediately).
 pub(crate) struct Client {
     runtime: RwLock<Option<Arc<Runtime>>>,
+    source: OnceLock<Arc<dyn ConfigSource>>,
+    refresh: tokio::sync::Mutex<Option<(ProviderRevision, Instant)>>,
     secret: String,
     auto_redirect: bool,
 }
@@ -89,6 +149,8 @@ impl Client {
     pub(crate) fn new(secret: String) -> Self {
         Self {
             runtime: RwLock::new(None),
+            source: OnceLock::new(),
+            refresh: tokio::sync::Mutex::new(None),
             secret,
             auto_redirect: !svod_kernel::config::flag("DISABLE_OIDC_AUTO_REDIRECT"),
         }
@@ -101,23 +163,78 @@ impl Client {
             .clone()
     }
 
+    pub(crate) fn bind(&self, state: &AppState) {
+        if let Some(source) = state.get::<dyn ConfigSource>() {
+            let _ = self.source.set(source);
+        }
+    }
+
+    async fn live_runtime(&self) -> Option<Arc<Runtime>> {
+        let previous = self.runtime();
+        let Some(source) = self.source.get() else {
+            return previous;
+        };
+        let revision = previous.as_ref().and_then(|rt| rt.revision);
+        let ProviderConfig::Changed { revision, config } = source.current(revision).await? else {
+            return previous;
+        };
+        let mut failed = self.refresh.lock().await;
+        if let Some(rt) = self.runtime().filter(|rt| rt.revision == Some(revision)) {
+            return self.is_current(&rt).await.then_some(rt);
+        }
+        if failed.is_some_and(|(key, until)| key == revision && Instant::now() < until)
+            || !matches!(
+                source.current(Some(revision)).await,
+                Some(ProviderConfig::Unchanged)
+            )
+        {
+            return None;
+        }
+        let runtime = build_runtime(config, self.secret.clone(), Some(revision)).await;
+        let Some(runtime) = runtime else {
+            *failed = Some((revision, Instant::now() + Duration::from_secs(5)));
+            return None;
+        };
+        if !self.is_current(&runtime).await {
+            return None;
+        }
+        *failed = None;
+        let runtime = Arc::new(runtime);
+        self.install(Some(runtime.clone()));
+        Some(runtime)
+    }
+
+    async fn is_current(&self, runtime: &Runtime) -> bool {
+        match self.source.get() {
+            Some(source) => matches!(
+                source.current(runtime.revision).await,
+                Some(ProviderConfig::Unchanged)
+            ),
+            None => true,
+        }
+    }
+
     async fn configure(&self, cfg: Option<OidcConfig>) -> Result<(), String> {
+        if self.source.get().is_some() {
+            return Err("OIDC is configured by the bound dynamic provider".into());
+        }
         let runtime = match cfg {
             Some(cfg) => Some(Arc::new(
-                build_runtime(cfg, self.secret.clone())
+                build_runtime(cfg, self.secret.clone(), None)
                     .await
-                    .ok_or_else(|| {
-                        "OIDC discovery не удался: проверьте issuer и доступность Keycloak"
-                            .to_owned()
-                    })?,
+                    .ok_or_else(|| DISCOVERY_FAILED.to_owned())?,
             )),
             None => None,
         };
+        self.install(runtime);
+        Ok(())
+    }
+
+    fn install(&self, runtime: Option<Arc<Runtime>>) {
         *self
             .runtime
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
-        Ok(())
     }
 }
 
@@ -129,81 +246,128 @@ pub fn auto_redirect_enabled(state: &AppState) -> bool {
 
 #[derive(Deserialize)]
 struct Discovery {
+    issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
     end_session_endpoint: Option<String>,
 }
 
-/// Discovery (.well-known) и сборка Runtime. None — issuer недоступен/некорректен
-/// (остаётся локальный вход).
-async fn build_runtime(cfg: OidcConfig, secret: String) -> Option<Runtime> {
-    // Таймаут: чтобы сохранение настроек ЕЛК с недоступным issuer не висло.
+const DISCOVERY_FAILED: &str = "OIDC discovery failed; check the issuer and its availability";
+
+fn https_url(value: &str) -> Option<reqwest::Url> {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+impl Discovery {
+    fn valid(&self, issuer: &str, strict: bool) -> bool {
+        self.issuer == issuer
+            && (!strict
+                || [
+                    Some(self.authorization_endpoint.as_str()),
+                    Some(self.token_endpoint.as_str()),
+                    Some(self.jwks_uri.as_str()),
+                    self.end_session_endpoint.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .all(|url| https_url(url).is_some()))
+    }
+}
+
+async fn discover(cfg: &OidcConfig, strict: bool) -> Option<(reqwest::Client, Discovery)> {
     let http = reqwest::Client::builder()
         .tls_certs_only(builtin_roots())
-        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
         .build()
-        .unwrap_or_default();
+        .ok()?;
     let url = format!(
         "{}/.well-known/openid-configuration",
         cfg.issuer.trim_end_matches('/')
     );
-    match http.get(&url).send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(resp) => match resp.json::<Discovery>().await {
-                Ok(d) => {
-                    tracing::info!("OIDC enabled: issuer {}", cfg.issuer);
-                    Some(Runtime {
-                        jwks: RwLock::new(None),
-                        cfg,
-                        auth_endpoint: d.authorization_endpoint,
-                        token_endpoint: d.token_endpoint,
-                        jwks_uri: d.jwks_uri,
-                        end_session_endpoint: d.end_session_endpoint,
-                        secret,
-                        http,
-                    })
-                }
-                Err(e) => {
-                    tracing::error!("OIDC discovery: invalid response ({e})");
-                    None
-                }
-            },
-            Err(e) => {
-                tracing::error!("OIDC discovery: {e}; local login only");
-                None
-            }
-        },
-        Err(e) => {
-            tracing::error!("OIDC discovery unreachable ({e}); local login only");
-            None
-        }
+    let mut response = http
+        .get(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
     }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > 64 * 1024 - data.len() {
+            return None;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let metadata = serde_json::from_slice::<Discovery>(&data).ok()?;
+    metadata
+        .valid(&cfg.issuer, strict)
+        .then_some((http, metadata))
 }
 
-/// Изменить настройки OIDC зарегистрированного приложения. Если discovery не
-/// удался, прежние настройки остаются в силе.
+async fn build_runtime(
+    cfg: OidcConfig,
+    secret: String,
+    revision: Option<ProviderRevision>,
+) -> Option<Runtime> {
+    let (http, discovery) = discover(&cfg, revision.is_some()).await?;
+    Some(Runtime {
+        jwks: RwLock::new(None),
+        cfg,
+        revision,
+        auth_endpoint: discovery.authorization_endpoint,
+        token_endpoint: discovery.token_endpoint,
+        jwks_uri: discovery.jwks_uri,
+        end_session_endpoint: discovery.end_session_endpoint,
+        secret,
+        http,
+    })
+}
+
+/// Update settings for the registered OIDC application. If discovery fails, the previous settings
+/// remain in effect.
 pub async fn reconfigure(state: &AppState, cfg: Option<OidcConfig>) -> Result<(), String> {
     state
         .get::<Client>()
-        .ok_or_else(|| "OidcPlugin не подключён".to_owned())?
+        .ok_or_else(|| "OidcPlugin is not connected".to_owned())?
         .configure(cfg)
         .await
 }
 
 pub fn enabled(state: &AppState) -> bool {
-    runtime(state).is_some()
+    state
+        .get::<Client>()
+        .is_some_and(|client| client.runtime().is_some())
 }
 
-fn runtime(state: &AppState) -> Option<Arc<Runtime>> {
-    state.get::<Client>()?.runtime()
+pub(crate) async fn interactive_enabled(state: &AppState) -> bool {
+    runtime(state).await.is_some()
+}
+
+async fn runtime(state: &AppState) -> Option<Arc<Runtime>> {
+    state.get::<Client>()?.live_runtime().await
 }
 
 fn b64url(bytes: impl AsRef<[u8]>) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// SPA-страница входа (origin из post_login_url + /login) — для возврата ошибок.
+/// SPA sign-in page (origin from post_login_url + /login)—for returning errors.
 fn front_login(rt: &Runtime) -> String {
     let u = &rt.cfg.post_login_url;
     if let Some(idx) = u.find("://")
@@ -214,12 +378,14 @@ fn front_login(rt: &Runtime) -> String {
     format!("{u}/login")
 }
 
-// ── tx-cookie (state/nonce/verifier, подписана нашим секретом) ────────────────
+// ── tx-cookie (state/nonce/verifier, signed with our secret) ────────────────
 #[derive(Serialize, Deserialize)]
 struct Tx {
     state: String,
     nonce: String,
     verifier: String,
+    #[serde(default)]
+    revision: Option<ProviderRevision>,
     exp: u64,
 }
 
@@ -233,6 +399,7 @@ fn encode_tx(
         state: state.into(),
         nonce: nonce.into(),
         verifier: verifier.into(),
+        revision: rt.revision,
         exp: jsonwebtoken::get_current_timestamp() + 600,
     };
     encode(
@@ -243,24 +410,26 @@ fn encode_tx(
 }
 fn decode_tx(rt: &Runtime, token: &str) -> Option<Tx> {
     let v = Validation {
-        // Аудиторию проверяем сами (см. валидацию id_token) — здесь только подпись.
+        // We verify the audience ourselves (see id_token validation)—only the signature is checked
+        // here.
         validate_aud: false,
         ..Default::default()
     };
     decode::<Tx>(token, &DecodingKey::from_secret(rt.secret.as_bytes()), &v)
         .ok()
         .map(|d| d.claims)
+        .filter(|tx| tx.revision == rt.revision)
 }
 
-/// Доступные провайдеры входа (для выбора способа на SPA).
+/// Available sign-in providers (for choosing a method in the SPA).
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthProviders {
-    /// Доступен ли вход через ЕЛК (OIDC настроен).
+    /// Whether OIDC sign-in is configured.
     pub oidc: bool,
-    /// Разрешён ли самописный вход (логин/пароль).
+    /// Whether custom sign-in (username/password) is allowed.
     pub local_login: bool,
-    /// Авто-редирект на ЕЛК при отключённом локальном входе.
+    /// Redirect to the OIDC provider if local sign-in is disabled.
     pub oidc_auto_redirect: bool,
     pub oidc_logout_post: bool,
     pub credentials_change_ends_session: bool,
@@ -274,11 +443,11 @@ pub struct CsrfTransport {
     pub header: String,
 }
 
-fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
-    let Some(rt) = runtime(state) else {
+async fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
+    let Some(rt) = runtime(state).await else {
         return Redirect::to("/login?error=oidc_disabled").into_response();
     };
-    // PKCE: verifier — 64 hex-символа (два uuid), challenge = base64url(sha256).
+    // PKCE: verifier is 64 hex characters (two uuid values); challenge = base64url(sha256).
     let verifier = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -288,22 +457,24 @@ fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
     let state = uuid::Uuid::new_v4().to_string();
     let nonce = uuid::Uuid::new_v4().to_string();
 
-    let e = |s: &str| urlencoding::encode(s).into_owned();
     let scope = if svod_kernel::config::flag("SVOD_OIDC_LINK_VERIFIED_EMAIL") {
         "openid profile email"
     } else {
         "openid profile"
     };
-    let auth_url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
-        rt.auth_endpoint,
-        e(&rt.cfg.client_id),
-        e(&rt.cfg.redirect_uri),
-        e(scope),
-        e(&state),
-        e(&nonce),
-        e(&challenge),
-    );
+    let Ok(mut auth_url) = reqwest::Url::parse(&rt.auth_endpoint) else {
+        return Redirect::to("/login?error=oidc_disabled").into_response();
+    };
+    auth_url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", &rt.cfg.client_id),
+        ("redirect_uri", &rt.cfg.redirect_uri),
+        ("scope", scope),
+        ("state", &state),
+        ("nonce", &nonce),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+    ]);
     let Ok(transaction) = encode_tx(&rt, &state, &nonce, &verifier) else {
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -313,7 +484,7 @@ fn start_login(state: &AppState, jar: CookieJar, secure: bool) -> Response {
         .same_site(SameSite::Lax)
         .secure(secure)
         .build();
-    (jar.add(cookie), Redirect::to(&auth_url)).into_response()
+    (jar.add(cookie), Redirect::to(auth_url.as_str())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -351,15 +522,15 @@ struct IdClaims {
     nonce: Option<String>,
 }
 
-/// Колбэк OIDC: обмен кода, валидация id_token, выдача session-cookie.
+/// OIDC callback: exchange code, validate id_token, issue session-cookie.
 #[utoipa::path(
     get, path = "/api/v1/auth/oidc/callback", tag = "auth",
-    description = "Колбэк ЕЛК: проверяет код/state/nonce, валидирует id_token (JWKS), ставит cookie-сессию и редиректит в приложение (или на /login?error при ошибке).",
+    description = "OIDC callback: validate code/state/nonce, validate id_token (JWKS), set the session cookie, and redirect to the application (or to /login?error on failure).",
     params(
-        ("code" = Option<String>, Query, description = "Код авторизации от Keycloak"),
+        ("code" = Option<String>, Query, description = "Authorization code from Keycloak"),
         ("state" = Option<String>, Query, description = "CSRF/PKCE state")
     ),
-    responses((status = 303, description = "Редирект в приложение (успех) или на /login?error"))
+    responses((status = 303, description = "Redirect to the application on success, or to /login?error"))
 )]
 pub async fn callback(
     axum::extract::State(cx): axum::extract::State<crate::AuthCtx>,
@@ -368,7 +539,10 @@ pub async fn callback(
     client: crate::geoip::ClientIp,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let Some(rt) = runtime(&cx.platform) else {
+    let Some(oidc) = cx.platform.get::<Client>() else {
+        return Redirect::to("/login?error=oidc_disabled").into_response();
+    };
+    let Some(rt) = oidc.live_runtime().await else {
         return Redirect::to("/login?error=oidc_disabled").into_response();
     };
     let fail = |jar: CookieJar, reason: &str| -> Response {
@@ -380,9 +554,8 @@ pub async fn callback(
             .into_response()
     };
 
-    // Возврат после выхода из ЕЛК. Адрес возврата после выхода ЕЛК принимает
-    // только из списка адресов колбэка клиента, отдельного у нас нет — поэтому
-    // ЕЛК присылает браузер сюда же, без кода и с нашей меткой.
+    // On logout, the provider redirects the browser to the same address as on login, but without an
+    // authorization code and with a session-terminated marker.
     let mark = jar.get(LOGOUT_COOKIE).map(|c| c.value().to_string());
     if is_logout_return(q.code.as_deref(), q.state.as_deref(), mark.as_deref()) {
         let jar = jar.remove(Cookie::build(LOGOUT_COOKIE).path(TX_PATH).build());
@@ -417,6 +590,9 @@ pub async fn callback(
         }
     };
 
+    if !oidc.is_current(&rt).await {
+        return fail(jar, "oidc_changed");
+    }
     match managed::complete(&cx, &rt, &claims, client, &headers, jar.clone()).await {
         Ok(jar) => finish_login(jar, token.id_token, &rt, managed::secure(&cx.platform)),
         Err(error) => {
@@ -448,8 +624,13 @@ async fn record_login(
 }
 
 fn finish_login(jar: CookieJar, id_token: String, rt: &Runtime, secure: bool) -> Response {
-    // id_token сохраняем для корректного выхода (end-session id_token_hint).
-    let id_cookie = Cookie::build((ID_COOKIE, id_token))
+    // Store `id_token` to support proper logout (`end-session id_token_hint`).
+    let hint = if let Some(revision) = rt.revision {
+        format!("{revision}:{id_token}")
+    } else {
+        id_token
+    };
+    let id_cookie = Cookie::build((ID_COOKIE, hint))
         .path(ID_PATH)
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -462,28 +643,32 @@ fn finish_login(jar: CookieJar, id_token: String, rt: &Runtime, secure: bool) ->
     (jar, Redirect::to(&rt.cfg.post_login_url)).into_response()
 }
 
-fn end_session(state: &AppState, jar: CookieJar, secure: bool, headers: &HeaderMap) -> Response {
-    // Полный выход: гасим и нашу сессию, и сессию ЕЛК.
-    //
-    // Раньше гасили только свою. Сессия ЕЛК оставалась, и следующий человек за
-    // тем же компьютером, нажав «Войти», попадал внутрь под чужой учёткой без
-    // пароля. Единый вход ВШЭ общий, поэтому выход завершает его и в остальных
-    // сервисах вуза — это осознанно, решение 05.10.2026.
-    let id_token = jar.get(ID_COOKIE).map(|c| c.value().to_string());
-    let jar = jar.remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
-    let to_elk = runtime(state).and_then(|rt| {
+async fn end_session(
+    state: &AppState,
+    jar: CookieJar,
+    secure: bool,
+    headers: &HeaderMap,
+) -> Response {
+    // End the provider session so the next sign-in from this device does not reuse it.
+    // Other applications that share the provider session may also be signed out.
+    let provider_logout = runtime(state).await.and_then(|rt| {
         let end = rt.end_session_endpoint.as_deref()?;
         let state = uuid::Uuid::new_v4().simple().to_string();
-        let url = end_session_url(
-            end,
-            &rt.cfg.client_id,
-            &rt.cfg.redirect_uri,
-            id_token.as_deref(),
-            &state,
-        )?;
+        let hint = jar.get(ID_COOKIE).and_then(|cookie| {
+            let value = cookie.value();
+            match rt.revision {
+                Some(revision) => {
+                    let (key, hint) = value.split_once(':')?;
+                    (key.parse::<ProviderRevision>().ok()? == revision).then_some(hint)
+                }
+                None => (!value.contains(':')).then_some(value),
+            }
+        });
+        let url = end_session_url(end, &rt.cfg.client_id, &rt.cfg.redirect_uri, hint, &state)?;
         Some((url, state))
     });
-    match to_elk {
+    let jar = jar.remove(Cookie::build(ID_COOKIE).path(ID_PATH).build());
+    match provider_logout {
         Some((url, state)) => {
             let mark = Cookie::build((LOGOUT_COOKIE, state))
                 .path(TX_PATH)
@@ -493,8 +678,7 @@ fn end_session(state: &AppState, jar: CookieJar, secure: bool, headers: &HeaderM
                 .build();
             logout_response(jar.add(mark), &url, headers)
         }
-        // ЕЛК выключен или не отдал адрес выхода — выходим только у себя.
-        // Метка «только что вышли» не даёт странице входа сразу увести на ЕЛК.
+        // The logout query flag prevents automatic sign-in when the provider has no logout URL.
         None => logout_response(jar, "/login?logout=1", headers),
     }
 }
@@ -517,14 +701,13 @@ fn logout_response(jar: CookieJar, url: &str, headers: &HeaderMap) -> Response {
     }
 }
 
-/// Адрес выхода ЕЛК.
+/// The OIDC provider's session termination URL.
 ///
-/// `post_logout_redirect_uri` — наш адрес колбэка: другого ЕЛК не примет,
-/// список адресов выхода у клиента совпадает со списком адресов колбэка
-/// (проверено 05.10.2026: колбэк — 302, страница входа и корень — 400).
+/// Use the client's callback URL for `post_logout_redirect_uri`. Register it with the provider as
+/// an allowed post-logout URL.
 ///
-/// `id_token_hint` передаём, когда он есть: без него Keycloak при живой сессии
-/// показывает свою страницу «Вы уверены, что хотите выйти?».
+/// Pass `id_token_hint` when available: without it, Keycloak displays its “Are you sure you want to
+/// log out?” page while the session is still active.
 fn end_session_url(
     end_session: &str,
     client_id: &str,
@@ -545,9 +728,9 @@ fn end_session_url(
         .map(String::from)
 }
 
-/// Это возврат после выхода, а не вход: кода нет, а state совпадает с меткой,
-/// которую мы поставили при выходе. Метка случайная — постоянная строка дала
-/// бы разлогинить человека любой ссылкой на колбэк.
+/// This is a post-logout redirect, not a login: there is no code, and `state` matches the marker we
+/// set on logout. The marker is random; a fixed string would let anyone log out a user with any
+/// link to the callback.
 fn is_logout_return(code: Option<&str>, state: Option<&str>, mark: Option<&str>) -> bool {
     code.is_none() && state.is_some() && state == mark
 }
@@ -578,7 +761,7 @@ async fn validate_id_token(
     let header = jsonwebtoken::decode_header(id_token)?;
     let kid = header
         .kid
-        .ok_or_else(|| anyhow::anyhow!("id_token без kid"))?;
+        .ok_or_else(|| anyhow::anyhow!("id_token has no kid"))?;
     let jwks: Jwks = rt
         .http
         .get(&rt.jwks_uri)
@@ -591,7 +774,7 @@ async fn validate_id_token(
         .keys
         .into_iter()
         .find(|k| k.kid.as_deref() == Some(&kid))
-        .ok_or_else(|| anyhow::anyhow!("kid не найден в JWKS"))?;
+        .ok_or_else(|| anyhow::anyhow!("kid not found in JWKS"))?;
     let dk = DecodingKey::from_rsa_components(&key.n, &key.e)?;
 
     let mut val = Validation::new(Algorithm::RS256);
@@ -600,36 +783,29 @@ async fn validate_id_token(
     let data = decode::<IdClaims>(id_token, &dk, &val)?;
 
     if data.claims.nonce.as_deref() != Some(expected_nonce) {
-        return Err(anyhow::anyhow!("nonce не совпал"));
+        return Err(anyhow::anyhow!("nonce does not match"));
     }
     Ok(data.claims)
 }
 
-// ── Bearer-токены OAuth: доступ для внешних клиентов (ChatGPT и подобные) ────
+// An external OAuth client sends `Authorization: Bearer` on behalf of the user. Each request is
+// validated and audited under that user's account.
 //
-// Зачем. Клиенты вроде ChatGPT ходят в MCP по OAuth: человек входит под собой,
-// клиент получает access-token и шлёт его в `Authorization: Bearer`. До сих пор
-// такой токен у нас не принимался, и единственным способом дать доступ было
-// выдать API-токен — общий, под одной учёткой. Двое людей в двух чатах работали
-// бы правами `badlord` (админ), и в журнале обе сессии выглядели бы одинаково.
+// Token validation:
 //
-// ЧТО ЗДЕСЬ ПРОВЕРЯЕТСЯ И ПОЧЕМУ ИМЕННО ЭТО:
+// 1. Verify the signature using the issuer's JWKS. SET THE ALGORITHM OURSELVES (RS256); do not take
+//    it from the token
+//    header. Otherwise, an attacker could declare `alg: none` or supply HS256, using our public key
+//    as the “secret” they already know.
+// 2. Issuer. We do not accept a token from another realm.
+// 3. Expiration. `Validation` checks `exp`.
+// 4. Audience (`aud`) from OIDC_BEARER_AUDIENCE. If the list is empty, Bearer is disabled.
+// 5. Map `(issuer, sub)` to an active account in auth_oidc_subjects.
 //
-// 1. Подпись по JWKS издателя. Алгоритм ЗАДАЁМ САМИ (RS256), а не берём из
-//    заголовка токена: иначе подделыватель объявит `alg: none` или подсунет
-//    HS256, где нашим «ключом» окажется публичный ключ, который он и так знает.
-// 2. Издатель. Токен чужого realm-а нам никто.
-// 3. Срок. Проверяет `Validation` по `exp`.
-// 4. Адресат (`aud`) из OIDC_BEARER_AUDIENCE. Если список пуст, Bearer отключён.
-// 5. Связь (issuer, sub) с активной учётной записью из auth_oidc_subjects.
-//
-// Права берутся из НАШЕЙ учётки, а не из ролей в токене: роли в Keycloak
-// принадлежат Keycloak, а кто у нас менеджер — знаем мы.
+// Permissions come from the local account, not the provider token's roles.
 
-/// Кому должен быть выдан Bearer-токен провайдера: значения `aud` через запятую.
-/// Для MCP это адрес ресурса из его метаданных (RFC 9728), например
-/// `https://mcp.example.ru/mcp`; в Keycloak его кладёт в токен audience-mapper
-/// клиента.
+/// Comma-separated allowed `aud` values for provider Bearer tokens. The token audience must match
+/// the requested resource.
 fn bearer_audience() -> Vec<String> {
     parse_audiences(svod_kernel::config::str_var("OIDC_BEARER_AUDIENCE").as_deref())
 }
@@ -643,9 +819,9 @@ fn parse_audiences(v: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Сколько держим ключи издателя. Ходить за JWKS на каждый запрос нельзя: это
-/// сетевой вызов на каждый вызов API. Час — компромисс: ротация ключей у
-/// Keycloak редка, а неизвестный `kid` мы всё равно перечитываем сразу.
+/// How long to cache issuer keys. Fetching JWKS on every request would mean a network call for
+/// every API call. One hour is a compromise: Keycloak rarely rotates keys, and we re-fetch
+/// immediately for an unknown `kid` anyway.
 const JWKS_TTL: Duration = Duration::from_secs(3600);
 
 struct KeyCache {
@@ -658,8 +834,8 @@ struct AccessClaims {
     sub: Option<String>,
 }
 
-/// Ключи издателя: из памяти, если свежие. `force` — перечитать не глядя на срок
-/// (зовём, когда `kid` из токена не нашёлся: скорее всего, ключи повернули).
+/// Issuer keys: use the in-memory cache if fresh. `force` re-fetches regardless of age (called when
+/// the token's `kid` is missing: the keys have probably rotated).
 async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
     if !force
         && let Ok(g) = rt.jwks.read()
@@ -689,7 +865,7 @@ async fn jwks_keys(rt: &Runtime, force: bool) -> Option<Arc<Vec<Jwk>>> {
     Some(keys)
 }
 
-/// Проверить access-token и достать из него логин. `None` — токен не наш.
+/// Validate the access token and extract the login. `None` means the token is not ours.
 async fn verify_access_token(
     rt: &Runtime,
     token: &str,
@@ -698,7 +874,7 @@ async fn verify_access_token(
     let validation = validation(&rt.cfg.issuer, audiences)?;
     let header = jsonwebtoken::decode_header(token).ok()?;
     let kid = header.kid?;
-    // Сначала из памяти; не нашли ключ — перечитываем и пробуем ещё раз.
+    // Check memory first; if the key is missing, re-fetch and try again.
     let mut keys = jwks_keys(rt, false).await?;
     if !keys.iter().any(|k| k.kid.as_deref() == Some(&kid)) {
         keys = jwks_keys(rt, true).await?;
@@ -706,14 +882,14 @@ async fn verify_access_token(
     let key = keys.iter().find(|k| k.kid.as_deref() == Some(&kid))?;
     let dk = DecodingKey::from_rsa_components(&key.n, &key.e).ok()?;
 
-    // Алгоритм, издатель и адресат заданы приложением.
+    // The application sets the algorithm, issuer, and audience.
     decode::<AccessClaims>(token, &dk, &validation)
         .ok()
         .map(|d| d.claims)
 }
 
-/// Правила проверки токена — отдельно, чтобы их можно было прочитать и проверить
-/// тестом, а не выискивать среди сетевых вызовов.
+/// Keep token validation rules separate so they can be inspected and tested instead of being buried
+/// among network calls.
 fn validation(issuer: &str, audience: &[String]) -> Option<Validation> {
     if audience.is_empty() {
         return None;
@@ -727,14 +903,58 @@ fn validation(issuer: &str, audience: &[String]) -> Option<Validation> {
 #[cfg(test)]
 mod bearer_tests {
     use super::*;
+
+    #[test]
+    fn dynamic_configuration_requires_https_and_redacts_credentials() -> anyhow::Result<()> {
+        let mut settings = serde_json::json!({
+            "issuer": "https://id.example/realms/corp",
+            "client_id": "service",
+            "client_secret": "fixture-password\r\n",
+            "redirect_uri": "https://service.example/api/v1/auth/oidc/callback",
+            "post_login_url": "https://service.example"
+        });
+        let parse = |value: &serde_json::Value| {
+            OidcConfig::from_provider_settings(value).map_err(anyhow::Error::msg)
+        };
+        let config = parse(&settings)?;
+        assert_eq!(config.client_secret, "fixture-password");
+        assert!(!format!("{config:?}").contains("fixture-password"));
+        settings["issuer"] = "https://name:password@id.example/realms/corp".into();
+        assert!(parse(&settings).is_err());
+        settings["issuer"] = "https://id.example/realms/corp".into();
+        settings["redirect_uri"] = "http://service.example/api/v1/auth/oidc/callback".into();
+        assert!(parse(&settings).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_discovery_rejects_another_issuer_or_downgraded_endpoints() {
+        let issuer = "https://id.example/realms/corp";
+        let mut metadata = Discovery {
+            issuer: issuer.into(),
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+            end_session_endpoint: None,
+        };
+        assert!(metadata.valid(issuer, true));
+        assert!(!metadata.valid("https://id.example/realms/other", true));
+        metadata.token_endpoint = "http://id.example/token".into();
+        assert!(!metadata.valid(issuer, true));
+    }
+
     #[test]
     fn validation_pins_algorithm_and_issuer() -> anyhow::Result<()> {
         let v = validation("https://auth.example/realms/x", &["svc".into()])
             .ok_or_else(|| anyhow::anyhow!("no validation for configured audience"))?;
         assert!(v.algorithms.contains(&Algorithm::RS256));
-        assert_eq!(v.algorithms.len(), 1, "ровно один алгоритм, без выбора");
+        assert_eq!(
+            v.algorithms.len(),
+            1,
+            "exactly one algorithm, no negotiation"
+        );
         assert!(v.validate_aud);
-        assert!(v.iss.is_some(), "издатель обязан проверяться");
+        assert!(v.iss.is_some(), "issuer must be verified");
         Ok(())
     }
 
@@ -748,17 +968,16 @@ mod bearer_tests {
         );
     }
 
-    // Подписываем настоящим RSA-ключом и проверяем тем же путём, что и в бою:
-    // `decode` с нашими правилами. Так проверяется поведение, а не поле структуры.
-    // Закрытый ключ — PKCS#1 DER; открытый задаём компонентами `n`/`e`, ровно
-    // как он приходит из JWKS Keycloak.
-    const ЗАКРЫТЫЙ: &[u8] = include_bytes!("../testdata/rsa_private.der");
-    const МОДУЛЬ: &str = include_str!("../testdata/rsa_n.txt");
-    const ИЗДАТЕЛЬ: &str = "https://auth.example/realms/x";
+    // Sign with a real RSA key and verify through the same path used in production: `decode` with
+    // our rules. This tests behavior, not a struct field. The private key is PKCS#1 DER; specify
+    // the public key using `n`/`e` components, exactly as it arrives from Keycloak JWKS.
+    const PRIVATE_KEY: &[u8] = include_bytes!("../testdata/rsa_private.der");
+    const MODULUS: &str = include_str!("../testdata/rsa_n.txt");
+    const ISSUER: &str = "https://auth.example/realms/x";
 
     fn test_token(aud: serde_json::Value) -> jsonwebtoken::errors::Result<String> {
         let claims = serde_json::json!({
-            "iss": ИЗДАТЕЛЬ,
+            "iss": ISSUER,
             "exp": jsonwebtoken::get_current_timestamp() + 600,
             "aud": aud,
             "preferred_username": "badlord",
@@ -766,18 +985,18 @@ mod bearer_tests {
         encode(
             &Header::new(Algorithm::RS256),
             &claims,
-            &EncodingKey::from_rsa_der(ЗАКРЫТЫЙ),
+            &EncodingKey::from_rsa_der(PRIVATE_KEY),
         )
     }
 
-    fn accepts_token(t: &str, адресаты: &[&str]) -> jsonwebtoken::errors::Result<bool> {
-        let адресаты: Vec<String> = адресаты.iter().map(|s| s.to_string()).collect();
-        let Some(validation) = validation(ИЗДАТЕЛЬ, &адресаты) else {
+    fn accepts_token(t: &str, audiences: &[&str]) -> jsonwebtoken::errors::Result<bool> {
+        let audiences: Vec<String> = audiences.iter().map(|s| s.to_string()).collect();
+        let Some(validation) = validation(ISSUER, &audiences) else {
             return Ok(false);
         };
         Ok(decode::<AccessClaims>(
             t,
-            &DecodingKey::from_rsa_components(МОДУЛЬ, "AQAB")?,
+            &DecodingKey::from_rsa_components(MODULUS, "AQAB")?,
             &validation,
         )
         .is_ok())
@@ -785,26 +1004,29 @@ mod bearer_tests {
 
     #[test]
     fn configured_audience_rejects_tokens_for_other_apps() -> anyhow::Result<()> {
-        let мой = "https://mcp.example/mcp";
+        let audience = "https://mcp.example/mcp";
         assert!(accepts_token(
-            &test_token(serde_json::json!(["account", мой]))?,
-            &[мой]
+            &test_token(serde_json::json!(["account", audience]))?,
+            &[audience]
         )?);
-        assert!(accepts_token(&test_token(serde_json::json!(мой))?, &[мой])?);
+        assert!(accepts_token(
+            &test_token(serde_json::json!(audience))?,
+            &[audience]
+        )?);
         assert!(!accepts_token(
             &test_token(serde_json::json!("account"))?,
-            &[мой]
+            &[audience]
         )?);
         assert!(!accepts_token(
             &test_token(serde_json::json!(["account", "grafana"]))?,
-            &[мой]
+            &[audience]
         )?);
         Ok(())
     }
 
     #[test]
     fn unconfigured_audience_disables_bearer_login() {
-        assert!(validation(ИЗДАТЕЛЬ, &[]).is_none());
+        assert!(validation(ISSUER, &[]).is_none());
     }
 }
 
@@ -812,8 +1034,8 @@ mod bearer_tests {
 mod logout_tests {
     use super::*;
 
-    const END: &str = "https://saml.hse.ru/realms/hse/protocol/openid-connect/logout";
-    const CB: &str = "https://aicatalog.hse.ru/api/v1/auth/oidc/callback";
+    const END: &str = "https://id.example/realms/corp/protocol/openid-connect/logout";
+    const CB: &str = "https://service.example/api/v1/auth/oidc/callback";
 
     fn query(url: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
         Ok(reqwest::Url::parse(url)?
@@ -852,27 +1074,52 @@ mod logout_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn logout_without_a_provider_clears_the_hint_and_returns_the_login_url()
+    -> anyhow::Result<()> {
+        use axum::{body::to_bytes, http::StatusCode};
+        use svod_kernel::platform::Platform;
+
+        let app = Arc::new(Platform::new());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("{ID_COOKIE}=id.tok.en").parse()?);
+        headers.insert(header::ACCEPT, "application/json".parse()?);
+        let jar = CookieJar::from_headers(&headers);
+
+        let response = end_session(&app, jar, true, &headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = Cookie::parse(response.headers()[header::SET_COOKIE].to_str()?)?;
+        assert_eq!(cookie.name(), ID_COOKIE);
+        assert_eq!(cookie.path(), Some(ID_PATH));
+        assert_eq!(cookie.max_age(), Some(time::Duration::ZERO));
+        let body = to_bytes(response.into_body(), 4 * 1024).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({ "redirectUrl": "/login?logout=1" })
+        );
+        Ok(())
+    }
+
     #[test]
     fn end_session_url_returns_to_callback_with_state_and_hint() -> anyhow::Result<()> {
-        let url = end_session_url(END, "rai", CB, Some("id.tok.en"), "s1")
+        let url = end_session_url(END, "service", CB, Some("id.tok.en"), "s1")
             .ok_or_else(|| anyhow::anyhow!("missing logout URL"))?;
         assert!(url.starts_with(END));
         let q = query(&url)?;
-        assert_eq!(q["client_id"], "rai");
-        // Другой адрес ЕЛК не примет: список адресов выхода = список колбэков.
+        assert_eq!(q["client_id"], "service");
+        // After logout, the browser returns to the registered client URL.
         assert_eq!(q["post_logout_redirect_uri"], CB);
         assert_eq!(q["state"], "s1");
-        // Без подсказки Keycloak спрашивает «Вы уверены?» при живой сессии.
+        // Without a hint, Keycloak asks “Are you sure?” while the session is still active.
         assert_eq!(q["id_token_hint"], "id.tok.en");
         Ok(())
     }
 
     #[test]
     fn end_session_url_without_id_token_still_logs_out() -> anyhow::Result<()> {
-        // Кука с id_token могла пропасть — выход всё равно идёт через ЕЛК,
-        // пусть и с его страницей подтверждения.
+        // Without the `id_token` cookie, the provider may ask to confirm logout.
         let q = query(
-            &end_session_url(END, "rai", CB, None, "s1")
+            &end_session_url(END, "service", CB, None, "s1")
                 .ok_or_else(|| anyhow::anyhow!("missing logout URL"))?,
         )?;
         assert!(!q.contains_key("id_token_hint"));
@@ -883,18 +1130,18 @@ mod logout_tests {
     #[test]
     fn logout_return_needs_matching_mark_and_no_code() {
         assert!(is_logout_return(None, Some("s1"), Some("s1")));
-        // Чужая или подставленная метка — не выход: иначе разлогинить
-        // человека можно было бы любой ссылкой на колбэк.
+        // A foreign or forged marker is not a logout: otherwise, anyone could log out a user with
+        // any link to the callback.
         assert!(!is_logout_return(None, Some("s1"), Some("s2")));
         assert!(!is_logout_return(None, Some("s1"), None));
         assert!(!is_logout_return(None, None, None));
-        // С кодом это вход, даже если state совпал.
+        // With a code, this is a login, even if `state` matches.
         assert!(!is_logout_return(Some("code"), Some("s1"), Some("s1")));
     }
 }
 
-/// Встроенные корни Mozilla (`webpki-root-certs`): не зависим от того, положены ли
-/// в контейнер системные сертификаты. DER для rustls не разбирается — ошибок нет.
+/// Use Mozilla's built-in roots (`webpki-root-certs`): this avoids depending on system certificates
+/// being installed in the container. DER parsing for rustls does not fail; there are no errors.
 fn builtin_roots() -> impl Iterator<Item = reqwest::Certificate> {
     webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()

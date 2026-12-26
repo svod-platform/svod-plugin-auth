@@ -1,4 +1,5 @@
-//! В модульной сборке внешнюю учётку определяют issuer и sub, а не изменяемые логин и почта.
+//! Identify external accounts by issuer and subject. Verified email can bootstrap a missing link
+//! only when explicitly enabled.
 use super::{IdClaims, Runtime};
 use crate::{
     AuthCtx,
@@ -105,7 +106,7 @@ async fn sign_in(
             }
         }
 
-        // Не заводим дубликат, если адрес уже есть, но связь нельзя подтвердить.
+        // Do not create a duplicate account when the existing address cannot be linked.
         #[derive(QueryableByName)]
         struct ExistingEmail {
             #[diesel(sql_type = diesel::sql_types::Bool)]
@@ -124,7 +125,7 @@ async fn sign_in(
             return Err(AppError::Unauthorized);
         }
     }
-    // Конфликт логина или внешнего ключа отменяет и создание учётки, и расход разового назначения роли.
+    // A username or subject conflict rolls back account creation and the one-time role grant.
     sql_query("WITH granted AS (
         UPDATE oidc_role_grants SET applied_at=now() WHERE username=$3 AND applied_at IS NULL RETURNING role
     ), created AS (
@@ -172,17 +173,17 @@ pub(super) fn secure(platform: &AppState) -> bool {
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/oidc/login", tag = "auth",
-    responses((status = 303, description = "Редирект на провайдер OIDC или страницу входа")))]
+    responses((status = 303, description = "Redirect to the OIDC provider or login page")))]
 pub(crate) async fn login(State(platform): State<AppState>, jar: CookieJar) -> Response {
-    super::start_login(&platform, jar, secure(&platform))
+    super::start_login(&platform, jar, secure(&platform)).await
 }
 
-#[utoipa::path(post,path="/api/v1/auth/oidc/logout",tag="auth",
-    description="Завершить текущую серверную сессию и выйти у провайдера OIDC.",
+#[utoipa::path(post, path = "/api/v1/auth/oidc/logout", tag = "auth",
+    description = "End the current server session and return the OIDC logout destination.",
     responses(
-        (status=200,description="Адрес перехода для Accept: application/json",body=super::LogoutRedirect<'static>),
-        (status=303,description="Возврат к провайдеру или на страницу входа"),
-        (status=403)
+        (status = 200, description = "Destination for Accept: application/json", body = super::LogoutRedirect<'static>),
+        (status = 303, description = "Redirect to the provider or to the login page"),
+        (status = 403)
     ))]
 pub(crate) async fn logout(
     State(cx): State<AuthCtx>,
@@ -193,7 +194,7 @@ pub(crate) async fn logout(
     let platform = cx.platform.clone();
     let secure = secure(&platform);
     let jar = sessions::logout(State(cx), ext, jar).await?;
-    Ok(super::end_session(&platform, jar, secure, &headers))
+    Ok(super::end_session(&platform, jar, secure, &headers).await)
 }
 
 pub(crate) fn configure(state: &AppState, settings: &svod_kernel::domain::settings::Settings) {
@@ -210,12 +211,15 @@ pub(crate) struct Resolver(pub Arc<Sessions>, pub Arc<super::Client>);
 #[async_trait::async_trait]
 impl OidcTokenResolver for Resolver {
     async fn resolve(&self, bearer: &str, model: Option<Arc<RoleModel>>) -> Option<AuthUser> {
-        let rt = self.1.runtime()?;
         let audience = super::bearer_audience();
         if audience.is_empty() || bearer.split('.').count() != 3 {
             return None;
         }
+        let rt = self.1.live_runtime().await?;
         let claims = super::verify_access_token(&rt, bearer, &audience).await?;
+        if !self.1.is_current(&rt).await {
+            return None;
+        }
         let user = account(&self.0.pool, &rt.cfg.issuer, &claims.sub?)
             .await
             .ok()??;

@@ -1,4 +1,4 @@
-//! Учётные записи и сессии PostgreSQL. Способы входа выбирает продукт.
+//! PostgreSQL accounts and sessions. The product chooses the sign-in methods.
 mod accounts;
 pub mod api_token;
 mod attempts;
@@ -37,8 +37,8 @@ use crate::store::{
 use svod_kernel::domain::repository::SettingsRepo;
 use svod_kernel::storage::Storage;
 
-/// Контекст плагина: только СВОИ порты, а не «всё хранилище».
-/// Собирается из реестра служб один раз; хендлеры получают его через `FromRef`.
+/// Plugin context: only its OWN ports, not “the entire storage.” Built once from the service
+/// registry; handlers receive it through `FromRef`.
 #[derive(Clone)]
 pub struct AuthCtx {
     pub users: Arc<dyn UserRepo>,
@@ -47,12 +47,12 @@ pub struct AuthCtx {
     pub registration: Arc<dyn RegistrationRepo>,
     pub grants: Arc<dyn OidcGrantRepo>,
     pub api_tokens: Arc<dyn ApiTokenRepo>,
-    /// Настройки платформы — универсальный порт ядра (нужен мастеру настройки).
+    /// Platform settings—the core’s universal port (needed by the setup wizard).
     pub settings: Arc<dyn SettingsRepo>,
     pub session: Arc<dyn svod_kernel::session::Session>,
-    /// Состояние приложения: вход обращается к швам платформы (перенос
-    /// авторства при смене логина, наличие объектов для экрана настройки) —
-    /// они службы реестра, а не глобальные провайдеры.
+    /// Application state: sign-in uses platform seams (transferring authorship when a login
+    /// changes, checking whether objects exist for the setup screen). These are service registry
+    /// services, not global providers.
     pub platform: AppState,
 }
 
@@ -75,7 +75,7 @@ impl FromRef<AppState> for AuthCtx {
 pub use handlers::local_login_enabled;
 pub use oidc::OidcConfig;
 
-/// Плагин аутентификации и учётных записей.
+/// Authentication and accounts plugin.
 pub struct AuthPlugin {
     _private: (),
 }
@@ -107,10 +107,10 @@ impl Plugin for AuthPlugin {
             id: "auth",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
-            name: "Аутентификация и учётные записи",
-            // Зависимостей от других плагинов нет: оповещение администраторов
-            // о запросе сброса пароля идёт СОБЫТИЕМ через шину, а кто и как его
-            // покажет — дело плагина уведомлений.
+            name: "Authentication and accounts",
+            // No dependencies on other plugins: admin notifications about a password reset request
+            // are sent as an EVENT through the bus; the notifications plugin decides who sees it
+            // and how.
             deps: &[],
             default_enabled: true,
             requires: &[
@@ -133,7 +133,9 @@ impl Plugin for AuthPlugin {
 
     fn configure(&self, platform: &AppState, settings: &svod_kernel::domain::settings::Settings) {
         let i = platform.install();
-        let oidc = platform.get::<OidcPlugin>().is_some() && settings.oidc_configured();
+        let oidc = platform.get::<OidcPlugin>().is_some()
+            && platform.get::<dyn oidc::ConfigSource>().is_none()
+            && settings.oidc_configured();
         let local_login =
             platform.get::<providers::PasswordLogin>().is_some() && handlers::local_login_enabled();
         crate::setup::init(crate::setup::SetupFlags {
@@ -150,7 +152,7 @@ impl Plugin for AuthPlugin {
             esb: settings.esb_configured(),
             local_login,
         });
-        if !local_login && !oidc {
+        if !local_login && !oidc && platform.get::<dyn oidc::ConfigSource>().is_none() {
             tracing::warn!("No interactive login method is configured");
         }
     }
@@ -177,7 +179,7 @@ impl Plugin for AuthPlugin {
         Some(doc)
     }
 
-    /// Свои таблицы плагин привозит с собой.
+    /// The plugin brings its own tables.
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
         &schema_sql::MANAGED
     }
@@ -204,20 +206,16 @@ impl Plugin for AuthPlugin {
     }
 }
 
-/// Конфиг OIDC-клиента из эффективных настроек. None — issuer не задан.
-/// Строится ЗДЕСЬ: форму настроек ЕЛК знает плагин входа, а не оболочка.
+/// Build the OIDC client from the effective settings. Incomplete credentials disable the static
+/// provider.
 pub fn oidc_config(s: &svod_kernel::domain::settings::Settings) -> Option<OidcConfig> {
     if !s.oidc_configured() {
         return None;
     }
     Some(OidcConfig {
         issuer: s.oidc_issuer.trim().to_string(),
-        client_id: or_default(&s.oidc_client_id, "airegistry-api"),
-        client_secret: if s.oidc_client_secret.is_empty() {
-            "airegistry-oidc-secret".into()
-        } else {
-            s.oidc_client_secret.clone()
-        },
+        client_id: s.oidc_client_id.trim().to_string(),
+        client_secret: s.oidc_client_secret.clone(),
         redirect_uri: or_default(
             &s.oidc_redirect_uri,
             "http://localhost:8080/api/v1/auth/oidc/callback",
@@ -226,12 +224,34 @@ pub fn oidc_config(s: &svod_kernel::domain::settings::Settings) -> Option<OidcCo
     })
 }
 
-/// Значение или подстановка, если пусто.
+/// Value or fallback if empty.
 fn or_default(v: &str, default: &str) -> String {
     let t = v.trim();
     if t.is_empty() {
         default.to_string()
     } else {
         t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn static_oidc_never_invents_client_credentials() -> anyhow::Result<()> {
+        let mut settings = svod_kernel::domain::settings::Settings {
+            oidc_issuer: "https://id.example/realms/corp".into(),
+            ..Default::default()
+        };
+        assert!(oidc_config(&settings).is_none());
+        settings.oidc_client_id = " client ".into();
+        settings.oidc_client_secret = " ".into();
+        assert!(oidc_config(&settings).is_none());
+        settings.oidc_client_secret = "configured secret".into();
+        let cfg = oidc_config(&settings).ok_or_else(|| anyhow::anyhow!("missing OIDC config"))?;
+        assert_eq!(cfg.client_id, "client");
+        assert_eq!(cfg.client_secret, settings.oidc_client_secret);
+        Ok(())
     }
 }
