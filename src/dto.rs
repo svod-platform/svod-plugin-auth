@@ -1,5 +1,5 @@
 //! DTO плагина аутентификации (utoipa-схемы): учётки, токены регистрации,
-//! выдача ролей ЕЛК, журнал входов, восстановление пароля.
+//! выдача ролей OIDC, журнал входов, восстановление пароля.
 use serde::{Deserialize, Serialize};
 use svod_kernel::datetime::utc_rfc3339;
 use utoipa::ToSchema;
@@ -33,7 +33,7 @@ pub struct CreateTokenRequest {
     pub expires_days: Option<i64>,
 }
 
-/// Предназначенная роль ЕЛК для админки («логин → роль»).
+/// Предназначенная роль OIDC для админки («логин → роль»).
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OidcRoleGrantView {
@@ -48,7 +48,7 @@ pub struct OidcRoleGrantView {
     pub created_by: String,
 }
 
-/// Создание предназначенной роли ЕЛК (логин + роль + необязательная заметка).
+/// Создание предназначенной роли OIDC (логин + роль + необязательная заметка).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateOidcRoleGrantRequest {
@@ -96,13 +96,12 @@ pub struct LocalUserView {
     pub active: bool,
     pub created_at: String,
     pub created_by: String,
-    /// `local` (вход по паролю) | `oidc` (вход через ЕЛК).
+    /// `local` (вход по паролю) | `oidc` (вход через OIDC).
     pub source: String,
     /// Последний УСПЕШНЫЙ вход, RFC 3339. `None` — не входил ни разу.
     ///
-    /// Отличается от `source`: тот говорит, откуда учётная запись, а это —
-    /// как человек вошёл в последний раз. Локальная учётка, заведённая до
-    /// перехода на ЕЛК, может входить уже через ЕЛК.
+    /// `source` обозначает происхождение учётной записи, а это поле — способ
+    /// последнего входа. Например, локальный пользователь может войти через OIDC.
     #[serde(default)]
     pub last_login_at: Option<String>,
     /// Способ последнего успешного входа: `local` | `oidc`.

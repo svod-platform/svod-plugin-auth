@@ -10,7 +10,7 @@
 //! нет, плагин создаёт их сам — ради этого перенос и делается.
 use svod_kernel::migrations::Migration;
 
-/// Учётные записи, журнал входов, второй фактор, приглашения и роли ЕЛК.
+/// Учётные записи, журнал входов, второй фактор, приглашения и роли OIDC.
 pub const MIGRATIONS: &[Migration] = &[Migration::baseline(
     "2026-07-26-000000_auth_tables",
     "local_users",
@@ -143,8 +143,8 @@ CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
         "2026-08-11-000000_api_tokens_last_used",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS last_used_at timestamp with time zone;",
     ),
-    // Область токена и объекты, созданные им: токен ИИ-помощника создаёт
-    // черновики от имени человека и правит только то, что создал сам.
+    // Токен `drafts` создаёт черновики от имени пользователя и может менять
+    // только те объекты, которые создал сам.
     Migration::new(
         "2026-11-13-000000_api_tokens_scope",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS scope text DEFAULT 'full' NOT NULL;

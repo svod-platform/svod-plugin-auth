@@ -25,8 +25,8 @@ use std::sync::Arc;
 
 /// Область токена: всё, что может владелец.
 pub const SCOPE_FULL: &str = "full";
-/// Область токена ИИ-помощника: только создание и правка своих черновиков.
-/// Какие запросы это значит, решает продукт (он знает маршруты каталога).
+/// Токен с доступом только к созданию и правке собственных черновиков.
+/// Доступные маршруты определяет приложение.
 pub const SCOPE_DRAFTS: &str = "drafts";
 
 /// SHA-256 hex от строки токена (ручное hex-кодирование — как в handlers.rs,
@@ -73,7 +73,7 @@ fn expires_from(spec: Option<&str>, now: Timestamp) -> ApiResult<Option<Timestam
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateApiTokenRequest {
-    /// Человекочитаемая метка токена (напр. «CI», «Claude Code»).
+    /// Метка токена, например «Импорт отчётов».
     pub name: String,
     /// Срок жизни: `30d`/`90d`/`365d`. Пусто — бессрочный.
     #[serde(default)]
