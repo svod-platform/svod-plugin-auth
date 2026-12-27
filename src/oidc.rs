@@ -968,58 +968,80 @@ mod bearer_tests {
         );
     }
 
-    // Sign with a real RSA key and verify through the same path used in production: `decode` with
-    // our rules. This tests behavior, not a struct field. The private key is PKCS#1 DER; specify
-    // the public key using `n`/`e` components, exactly as it arrives from Keycloak JWKS.
-    const PRIVATE_KEY: &[u8] = include_bytes!("../testdata/rsa_private.der");
-    const MODULUS: &str = include_str!("../testdata/rsa_n.txt");
+    // Generate a fresh test-only RSA key pair in memory, so the registry package can run tests
+    // without shipping a private key fixture. jsonwebtoken signs with PKCS#1 DER and verifies
+    // with the public modulus/exponent, as provided by an OIDC JWKS.
     const ISSUER: &str = "https://auth.example/realms/x";
 
-    fn test_token(aud: serde_json::Value) -> jsonwebtoken::errors::Result<String> {
+    fn test_keys() -> anyhow::Result<(EncodingKey, DecodingKey)> {
+        use aws_lc_rs::{
+            encoding::{AsDer, Pkcs8V1Der},
+            rsa::{KeyPair, KeySize, PublicKeyComponents},
+            signature::KeyPair as _,
+        };
+
+        let pair = KeyPair::generate(KeySize::Rsa2048)
+            .map_err(|_| anyhow::anyhow!("failed to generate test RSA key"))?;
+        let public = PublicKeyComponents::from(pair.public_key());
+        let pkcs8: Pkcs8V1Der<'static> = pair
+            .as_der()
+            .map_err(|_| anyhow::anyhow!("failed to serialize test RSA key"))?;
+        let private = pkcs8::PrivateKeyInfo::try_from(pkcs8.as_ref())
+            .map_err(|_| anyhow::anyhow!("failed to parse test RSA key"))?;
+        Ok((
+            EncodingKey::from_rsa_der(private.private_key),
+            DecodingKey::from_rsa_components(&b64url(public.n), &b64url(public.e))?,
+        ))
+    }
+
+    fn test_token(
+        aud: serde_json::Value,
+        key: &EncodingKey,
+    ) -> jsonwebtoken::errors::Result<String> {
         let claims = serde_json::json!({
             "iss": ISSUER,
             "exp": jsonwebtoken::get_current_timestamp() + 600,
             "aud": aud,
             "preferred_username": "badlord",
         });
-        encode(
-            &Header::new(Algorithm::RS256),
-            &claims,
-            &EncodingKey::from_rsa_der(PRIVATE_KEY),
-        )
+        encode(&Header::new(Algorithm::RS256), &claims, key)
     }
 
-    fn accepts_token(t: &str, audiences: &[&str]) -> jsonwebtoken::errors::Result<bool> {
+    fn accepts_token(
+        t: &str,
+        audiences: &[&str],
+        key: &DecodingKey,
+    ) -> jsonwebtoken::errors::Result<bool> {
         let audiences: Vec<String> = audiences.iter().map(|s| s.to_string()).collect();
         let Some(validation) = validation(ISSUER, &audiences) else {
             return Ok(false);
         };
-        Ok(decode::<AccessClaims>(
-            t,
-            &DecodingKey::from_rsa_components(MODULUS, "AQAB")?,
-            &validation,
-        )
-        .is_ok())
+        Ok(decode::<AccessClaims>(t, key, &validation).is_ok())
     }
 
     #[test]
     fn configured_audience_rejects_tokens_for_other_apps() -> anyhow::Result<()> {
         let audience = "https://mcp.example/mcp";
+        let (signing, verifying) = test_keys()?;
         assert!(accepts_token(
-            &test_token(serde_json::json!(["account", audience]))?,
-            &[audience]
+            &test_token(serde_json::json!(["account", audience]), &signing)?,
+            &[audience],
+            &verifying,
         )?);
         assert!(accepts_token(
-            &test_token(serde_json::json!(audience))?,
-            &[audience]
+            &test_token(serde_json::json!(audience), &signing)?,
+            &[audience],
+            &verifying,
         )?);
         assert!(!accepts_token(
-            &test_token(serde_json::json!("account"))?,
-            &[audience]
+            &test_token(serde_json::json!("account"), &signing)?,
+            &[audience],
+            &verifying,
         )?);
         assert!(!accepts_token(
-            &test_token(serde_json::json!(["account", "grafana"]))?,
-            &[audience]
+            &test_token(serde_json::json!(["account", "grafana"]), &signing)?,
+            &[audience],
+            &verifying,
         )?);
         Ok(())
     }

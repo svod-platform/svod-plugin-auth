@@ -7,7 +7,7 @@ edition = "2024"
 description = "Accounts, sessions and authentication for SVOD applications."
 license = "Apache-2.0"
 repository = "https://github.com/svod-platform/svod-plugin-auth"
-# The test RSA key pair is only for tests and is not included in the package.
+# Legacy test fixtures must not be included in the package; OIDC tests generate keys in memory.
 exclude = ["testdata"]
 
 # The “Authentication” plugin provides ways to obtain a session and manage accounts: local login,
@@ -51,3 +51,7 @@ async-trait = "0.1"
 # The plugin brings its own credential tables.
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
 diesel = { version = "2.4.1", default-features = false, features = ["postgres_backend", "uuid", "jiff", "serde_json"] }
+
+[dev-dependencies]
+aws-lc-rs = "1.20"
+pkcs8 = "0.10"
