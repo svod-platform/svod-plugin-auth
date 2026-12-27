@@ -147,17 +147,17 @@ impl PasswordPolicy {
         }
         let error = if length < self.min_length || length > self.max_length {
             format!(
-                "Длина пароля: от {} до {} символов",
+                "Password length: {} to {} characters",
                 self.min_length, self.max_length
             )
         } else if self.require_uppercase && !upper {
-            "Пароль должен содержать заглавную букву".into()
+            "Password must contain an uppercase letter".into()
         } else if self.require_lowercase && !lower {
-            "Пароль должен содержать строчную букву".into()
+            "Password must contain a lowercase letter".into()
         } else if self.require_digit && !digit {
-            "Пароль должен содержать цифру от 0 до 9".into()
+            "Password must contain a digit from 0 to 9".into()
         } else if self.require_special && !special {
-            "Пароль должен содержать знак пунктуации ASCII".into()
+            "Password must contain an ASCII punctuation character".into()
         } else {
             return Ok(());
         };
@@ -200,7 +200,7 @@ impl PasswordPolicy {
         .map_err(internal)?
         .ok_or(AppError::NotFound)?;
         if row.expired {
-            return Err(AppError::Conflict("Срок действия пароля истёк".into()));
+            return Err(AppError::Conflict("Password has expired".into()));
         }
         Ok(())
     }
@@ -254,12 +254,12 @@ impl PasswordPolicy {
                 if let Some(current) = current {
                     match previous.as_deref() {
                         Some(hash) if matches_password(&current, hash)? => (),
-                        _ => return Err(AppError::BadRequest("Неверный текущий пароль".into())),
+                        _ => return Err(AppError::BadRequest("Current password is incorrect".into())),
                     }
                 }
                 for hash in previous.iter().chain(history.iter().map(|row| &row.password_hash)) {
                     if matches_password(&password, hash)? {
-                        return Err(AppError::Conflict("Этот пароль уже использовался".into()));
+                        return Err(AppError::Conflict("This password has already been used".into()));
                     }
                 }
                 Ok::<_, AppError>((hash_password(&password, params)?, previous))
@@ -371,9 +371,9 @@ pub(crate) async fn change_password(
     }
     let uid = Uuid::parse_str(user.uid()).map_err(|_| AppError::NotFound)?;
     let storage = cx.platform.require::<Storage>();
-    let pool = storage
-        .pool()
-        .ok_or_else(|| AppError::NotConfigured("Смена пароля без PostgreSQL недоступна".into()))?;
+    let pool = storage.pool().ok_or_else(|| {
+        AppError::NotConfigured("Password change is unavailable without PostgreSQL".into())
+    })?;
     cx.platform
         .require::<PasswordPolicy>()
         .change(pool, uid, Some(req.current_password), req.password)
@@ -394,19 +394,19 @@ mod tests {
     #[test]
     fn validates_config_and_counts_unicode_characters() -> anyhow::Result<()> {
         let policy = PasswordPolicy::from_config(|_| Ok(None))?;
-        assert!(policy.validate("Яя1!яяяяяяяя").is_ok());
-        assert!(policy.validate("Яя1!яяяяяяя").is_err());
-        assert!(policy.validate(&format!("Яя1!{}", "я".repeat(124))).is_ok());
+        assert!(policy.validate("Éé1!éééééééé").is_ok());
+        assert!(policy.validate("Éé1!ééééééé").is_err());
+        assert!(policy.validate(&format!("Éé1!{}", "é".repeat(124))).is_ok());
         assert!(
             policy
-                .validate(&format!("Яя1!{}", "я".repeat(125)))
+                .validate(&format!("Éé1!{}", "é".repeat(125)))
                 .is_err()
         );
         for invalid in [
-            "яя1!яяяяяяяя",
-            "ЯЯ1!ЯЯЯЯЯЯЯЯ",
-            "Яяa!яяяяяяяя",
-            "Яя1 яяяяяяяя",
+            "éé1!éééééééé",
+            "ÉÉ1!ÉÉÉÉÉÉÉÉ",
+            "Ééa!éééééééé",
+            "Éé1 éééééééé",
         ] {
             assert!(policy.validate(invalid).is_err());
         }
@@ -431,7 +431,7 @@ mod tests {
                 _ => None,
             })
         })?;
-        assert!(lenient.validate("я").is_ok());
+        assert!(lenient.validate("é").is_ok());
         Ok(())
     }
 

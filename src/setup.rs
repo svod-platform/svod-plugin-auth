@@ -1,12 +1,12 @@
-//! First Setup: гейт первичной настройки + статус для админ-экрана.
+//! First Setup: initial setup gate and status for the admin screen.
 //!
-//! Гейт включается только в прод-режиме (`PROD_MODE=true`); в dev/демо
-//! (in-memory) его нет, чтобы не мешать разработке/показу. Пока админ не нажал
-//! «Завершить настройку» (а это возможно лишь когда инстанс `production_ready`),
-//! фронт блокирует все маршруты и ведёт на `/setup`.
+//! The gate is enabled only in production mode (`PROD_MODE=true`); it is disabled in dev/demo
+//! (in-memory) to avoid disrupting development and demos. Until an admin clicks “Finish setup”
+//! (which is possible only when the instance is `production_ready`), the frontend blocks all routes
+//! and redirects to `/setup`.
 //!
-//! Флаг завершения персистится в настройках (`setup.completed`), поэтому переживает
-//! рестарт и шарится между подами. Снимок флагов конфигурации делается на старте.
+//! The completion flag is persisted in settings (`setup.completed`), so it survives restarts and is
+//! shared across pods. Configuration flags are snapshotted at startup.
 use crate::AuthCtx;
 use std::sync::OnceLock;
 
@@ -16,10 +16,10 @@ use serde::Serialize;
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
 
-/// Ключ персистентного флага «настройка завершена» в хранилище настроек.
+/// Persistent settings key for the “setup completed” flag.
 const COMPLETED_KEY: &str = "setup.completed";
 
-/// Снимок флагов конфигурации (без секретных значений).
+/// Snapshot of configuration flags (without secret values).
 #[derive(Clone, Copy)]
 pub struct SetupFlags {
     pub database: bool,
@@ -40,7 +40,8 @@ pub fn init(flags: SetupFlags) {
     let _ = FLAGS.set(flags);
 }
 
-/// Наполнен ли инстанс демо-данными/демо-аккаунтами (для скрытия демо-входа в проде).
+/// Whether the instance is populated with demo data/accounts (used to hide demo sign-in in
+/// production).
 pub fn demo_data_enabled() -> bool {
     FLAGS.get().map(|f| f.demo_data).unwrap_or(false)
 }
@@ -52,7 +53,7 @@ fn flags() -> ApiResult<SetupFlags> {
         .ok_or_else(|| AppError::Internal("setup not initialised".into()))
 }
 
-/// Ключевые галочки прода выполнены (можно «Завершить»).
+/// Required production checks passed (setup can be finished).
 fn production_ready(f: &SetupFlags) -> bool {
     f.database
         && f.strong_auth_secret
@@ -97,11 +98,12 @@ async fn is_completed(cx: &AuthCtx) -> ApiResult<bool> {
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct SetupState {
-    /// Нужно ли блокировать сервис до завершения настройки (гейт активен и не завершён).
+    /// Whether to block the service until setup is complete (gate is active and setup is
+    /// unfinished).
     needs_setup: bool,
 }
 
-/// Публичный минимальный статус для гейта на фронте (без секретов и без авторизации).
+/// Minimal public status for the frontend gate (no secrets or authentication required).
 #[utoipa::path(get, path = "/api/v1/setup/state", tag = "setup",
     responses((status = 200, body = SetupState)))]
 pub async fn state(State(cx): State<AuthCtx>) -> ApiResult<Json<SetupState>> {
@@ -120,26 +122,26 @@ pub struct SetupStatus {
     admin_access: bool,
     mdm: bool,
     esb: bool,
-    /// Локальный вход по паролю отключён. Доступен только OIDC.
+    /// Local password sign-in is disabled. Only OIDC is available.
     local_login_disabled: bool,
-    /// Проверка доступности ссылок включена.
+    /// Link availability checks are enabled.
     link_check: bool,
-    /// Перенаправлять к провайдеру OIDC, если локальный вход отключён.
+    /// Redirect to the OIDC provider if local sign-in is disabled.
     oidc_auto_redirect: bool,
     registry_empty: bool,
-    /// Ключевые галочки прода выполнены — можно завершать настройку.
+    /// Required production checks passed—setup can be finished.
     production_ready: bool,
-    /// Гейт включён (прод-режим). В dev/демо false.
+    /// Gate enabled (production mode). False in dev/demo.
     gate_enabled: bool,
-    /// Настройка отмечена завершённой (персистентный флаг).
+    /// Setup is marked complete (persistent flag).
     completed: bool,
-    /// Сервис должен быть заблокирован до завершения.
+    /// Whether the service must be blocked until setup is complete.
     needs_setup: bool,
 }
 
 #[utoipa::path(
     get, path = "/api/v1/setup/status", tag = "setup",
-    description = "Чек-лист готовности к проду + флаги конфигурации (admin).",
+    description = "Production readiness checklist and configuration flags (admin).",
     responses((status = 200, body = SetupStatus), (status = 401), (status = 403))
 )]
 pub async fn status(
@@ -147,15 +149,20 @@ pub async fn status(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SetupStatus>> {
     let f = admin_flags(&cx, &user).await?;
+    let oidc = if cx.platform.get::<dyn crate::oidc::ConfigSource>().is_some() {
+        crate::oidc::interactive_enabled(&cx.platform).await
+    } else {
+        f.oidc
+    };
     let completed = is_completed(&cx).await?;
-    // Есть ли в реестре объекты — знает владелец объектов, спрашиваем через шов.
+    // Whether the registry contains any objects—the object owner knows, so ask through the seam.
     let registry_empty = svod_kernel::suggestions::values(&cx.platform, "object")
         .await
         .is_empty();
     Ok(Json(SetupStatus {
         database: f.database,
         strong_auth_secret: f.strong_auth_secret,
-        oidc: f.oidc,
+        oidc,
         demo_disabled: !f.demo_data,
         cors_locked: f.cors_locked,
         admin_access: f.admin_access,
@@ -163,7 +170,7 @@ pub async fn status(
         esb: f.esb,
         local_login_disabled: !f.local_login,
         link_check: svod_kernel::linkcheck::enabled(&cx.platform),
-        oidc_auto_redirect: crate::oidc::auto_redirect_enabled(&cx.platform),
+        oidc_auto_redirect: oidc && crate::oidc::auto_redirect_enabled(&cx.platform),
         registry_empty,
         production_ready: production_ready(&f),
         gate_enabled: f.prod_mode,
@@ -172,8 +179,8 @@ pub async fn status(
     }))
 }
 
-/// Отметить настройку завершённой (снимает гейт). Только админ и только когда
-/// инстанс `production_ready` — иначе 409.
+/// Mark the setup as complete (removes the gate). Admin only, and only when the instance is
+/// `production_ready`; otherwise, 409.
 #[utoipa::path(
     post, path = "/api/v1/setup/complete", tag = "setup",
     responses((status = 200, body = SetupState), (status = 401), (status = 403), (status = 409))
@@ -185,7 +192,7 @@ pub async fn complete(
     let f = admin_flags(&cx, &user).await?;
     if !production_ready(&f) {
         return Err(AppError::Conflict(
-            "Не выполнены ключевые требования прода — завершение недоступно".into(),
+            "Key production requirements are not met — completion is unavailable".into(),
         ));
     }
     cx.settings

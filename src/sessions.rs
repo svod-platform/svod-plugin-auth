@@ -1,4 +1,4 @@
-//! Серверные сессии СВОД. Браузер получает случайный ключ, база хранит только его HMAC.
+//! SVOD server-side sessions. The browser receives a random key; the database stores only its HMAC.
 mod api;
 pub(crate) mod login;
 #[cfg(test)]
@@ -158,6 +158,17 @@ fn agent(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty() && s.len() <= 1024)
 }
 
+macro_rules! live_session_query {
+    ($head:literal, $tail:literal) => {
+        concat!(
+            $head,
+            " FROM auth_sessions s JOIN local_users u ON u.id=s.user_id
+              WHERE u.active AND s.revoked_at IS NULL AND s.expires_at>now() ",
+            $tail
+        )
+    };
+}
+
 impl Sessions {
     pub(crate) fn attach_geoip(&self, geo: Arc<GeoIp>) -> anyhow::Result<()> {
         self.geo
@@ -171,6 +182,28 @@ impl Sessions {
 
     pub(crate) fn clear(&self, jar: CookieJar) -> CookieJar {
         self.policy.clear(jar)
+    }
+
+    /// Checks the server-side session from request extensions without reading the cookie or
+    /// extending the session.
+    pub async fn is_active(&self, current: &Current) -> ApiResult<bool> {
+        #[derive(QueryableByName)]
+        struct Active {
+            #[diesel(sql_type = Bool)]
+            active: bool,
+        }
+
+        let mut db = self.pool.get().await.map_err(internal)?;
+        sql_query(live_session_query!(
+            "SELECT EXISTS (SELECT 1",
+            "AND s.id=$1 AND s.user_id=$2 AND (s.absolute_at IS NULL OR s.absolute_at>now())) AS active"
+        ))
+        .bind::<SqlUuid, _>(current.id)
+        .bind::<SqlUuid, _>(current.user_id)
+        .get_result::<Active>(&mut *db)
+        .await
+        .map(|row| row.active)
+        .map_err(internal)
     }
 
     async fn lookup(
@@ -187,26 +220,25 @@ impl Sessions {
             return Ok(None);
         }
         let mut db = self.pool.get().await.map_err(internal)?;
-        sql_query("WITH live AS (
+        sql_query(live_session_query!(
+            "WITH live AS (
             SELECT s.id,s.user_id,u.username,u.name,u.role,s.location,s.expires_at,
-                $2 AND s.last_seen_at <= now() - make_interval(secs=>$3) AS due
-            FROM auth_sessions s JOIN local_users u ON u.id=s.user_id
-            WHERE s.token_hash=$1 AND u.active AND s.revoked_at IS NULL AND s.expires_at>now()
-            AND ($4 IS NULL OR s.ip=$4) AND ($5 IS NULL OR s.user_agent=$5)
+                $2 AND s.last_seen_at <= now() - make_interval(secs=>$3) AS due",
+            "AND s.token_hash=$1 AND ($4 IS NULL OR s.ip=$4) AND ($5 IS NULL OR s.user_agent=$5)
         ), touched AS (
             UPDATE auth_sessions s SET last_seen_at=now(),expires_at=least(now()+make_interval(secs=>$6),s.absolute_at)
             FROM live l WHERE l.due AND s.id=l.id AND s.revoked_at IS NULL AND s.expires_at>now()
             AND s.last_seen_at <= now() - make_interval(secs=>$3) RETURNING s.id,s.expires_at
         ) SELECT l.*, t.id IS NOT NULL AS renewed, ceil(extract(epoch FROM coalesce(t.expires_at,l.expires_at)-now()))::int AS ttl
-        FROM live l LEFT JOIN touched t ON l.id=t.id")
+        FROM live l LEFT JOIN touched t ON l.id=t.id"))
             .bind::<Binary,_>(p.digest(token)).bind::<Bool,_>(allow_touch)
             .bind::<Integer,_>(p.touch).bind::<Nullable<Text>,_>(ip.filter(|_| p.bind_ip))
             .bind::<Nullable<Text>,_>(ua.filter(|_| p.bind_agent)).bind::<Integer,_>(p.idle)
             .get_result(&mut *db).await.optional().map_err(internal)
     }
 
-    /// Вызывать только из доверенного адаптера после проверки личности и привязки к учётной записи СВОД.
-    /// Провайдер не задаёт роль, срок сессии или подпись cookie.
+    /// Call only from a trusted adapter, after verifying the identity and linking it to an SVOD
+    /// account. The provider does not set the role, session lifetime, or cookie signature.
     pub async fn establish(
         &self,
         jar: CookieJar,
@@ -245,7 +277,7 @@ impl Sessions {
         };
         let mut db = self.pool.get().await.map_err(internal)?;
         let issued = db.transaction::<_, diesel::result::Error, _>(async |db| {
-            // Смена пароля и выдача сессии сериализуются на одной строке пользователя.
+            // Password changes and session issuance are serialized on the same user row.
             let row = sql_query("SELECT auth_revision FROM local_users WHERE id=$1 AND active FOR UPDATE")
                 .bind::<SqlUuid,_>(user_id).get_result::<Revision>(db).await.optional()?;
             if row.is_none_or(|r| r.auth_revision != revision) { return Ok(false); }

@@ -1,13 +1,13 @@
-//! Помощники TOTP (двухфакторная аутентификация) поверх `totp-rs`.
-//! Секрет хранится base32; на вход — код из приложения-аутентификатора.
+//! TOTP (two-factor authentication) helpers built on `totp-rs`. The secret is stored as base32; the
+//! input is a code from an authenticator app.
 use totp_rs::{Algorithm, Secret, TOTP};
 
-const ISSUER: &str = "Реестр ИИ НИУ ВШЭ";
+const ISSUER: &str = "SVOD";
 const DIGITS: usize = 6;
-const SKEW: u8 = 1; // допускаем ±1 шаг (рассинхрон часов)
+const SKEW: u8 = 1; // Allow ±1 step to account for clock drift.
 const STEP: u64 = 30;
 
-/// Сгенерировать новый секрет (base32-строка для хранения).
+/// Generate a new secret (a base32 string to store).
 pub fn generate_secret_b32() -> String {
     Secret::generate_secret().to_encoded().to_string()
 }
@@ -28,7 +28,7 @@ fn build(secret_b32: &str, account: &str) -> Result<TOTP, String> {
     .map_err(|e| format!("totp build: {e}"))
 }
 
-/// QR (base64 PNG data-URL) + otpauth-URL для добавления в приложение.
+/// QR code (base64 PNG data URL) and otpauth URL for adding to an app.
 pub fn qr_and_url(secret_b32: &str, account: &str) -> Result<(String, String), String> {
     let totp = build(secret_b32, account)?;
     let url = totp.get_url();
@@ -36,7 +36,7 @@ pub fn qr_and_url(secret_b32: &str, account: &str) -> Result<(String, String), S
     Ok((format!("data:image/png;base64,{qr}"), url))
 }
 
-/// Проверить код против секрета (с учётом окна SKEW).
+/// Verify the code against the secret, accounting for the SKEW window.
 pub fn verify(secret_b32: &str, code: &str) -> bool {
     match build(secret_b32, "user") {
         Ok(totp) => totp.check_current(code.trim()).unwrap_or(false),

@@ -1,4 +1,4 @@
-//! Статические способы входа для `AuthPlugin::core()`.
+//! Static sign-in methods for `AuthPlugin::core()`.
 use crate::{
     PasswordPolicy, api_token, attempts::Attempts, handlers, oauth, oidc, openapi, sessions, store,
     user_admin,
@@ -67,7 +67,7 @@ fn method(
 #[utoipa::path(get, path = "/api/v1/auth/providers", tag = "auth",
     responses((status = 200, body = oidc::AuthProviders)))]
 pub(crate) async fn available(State(state): State<AppState>) -> Json<oidc::AuthProviders> {
-    let oidc = oidc::enabled(&state);
+    let oidc = oidc::interactive_enabled(&state).await;
     let csrf = state
         .get::<dyn svod_kernel::session::SessionLayer>()
         .and_then(|layer| {
@@ -160,7 +160,7 @@ impl Plugin for PasswordPlugin {
     fn manifest(&self) -> PluginManifest {
         method(
             PASSWORD.id,
-            "Локальный вход по паролю",
+            "Local password sign-in",
             &[AUTH],
             &[PasswordLogin::NAME, PasswordPolicy::NAME, Attempts::NAME],
         )
@@ -191,7 +191,7 @@ impl Plugin for TotpPlugin {
     fn manifest(&self) -> PluginManifest {
         method(
             "auth-totp",
-            "TOTP и резервные коды",
+            "TOTP and backup codes",
             &[PASSWORD],
             &[Self::NAME],
         )
@@ -236,8 +236,13 @@ impl Plugin for OidcPlugin {
         platform.provide(Arc::new(Self));
         Ok(())
     }
+    fn wire(&self, state: &AppState) {
+        state.require::<oidc::Client>().bind(state);
+    }
     fn configure(&self, state: &AppState, settings: &Settings) {
-        oidc::managed::configure(state, settings);
+        if state.get::<dyn oidc::ConfigSource>().is_none() {
+            oidc::managed::configure(state, settings);
+        }
     }
     fn routes(&self) -> Router<AppState> {
         oidc::routes()
@@ -255,7 +260,7 @@ impl Plugin for ApiTokenPlugin {
     fn manifest(&self) -> PluginManifest {
         method(
             TOKENS.id,
-            "Персональные API-токены",
+            "Personal API tokens",
             &[AUTH],
             &[<dyn ApiTokenResolver>::NAME],
         )
@@ -280,7 +285,7 @@ impl Plugin for ApiTokenPlugin {
 
 impl Plugin for OAuthPlugin {
     fn manifest(&self) -> PluginManifest {
-        method("auth-oauth", "OAuth 2.0 с PKCE", &[TOKENS], &[])
+        method("auth-oauth", "OAuth 2.0 with PKCE", &[TOKENS], &[])
     }
     fn routes(&self) -> Router<AppState> {
         oauth::routes()

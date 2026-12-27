@@ -1,11 +1,10 @@
-//! Долгоживущие API-токены (`mytask_*`) для агентов/интеграций.
+//! Long-lived API tokens (`svod_*`) for agents and integrations.
 //!
-//! Токен предъявляется как `Authorization: Bearer mytask_…`; в БД хранится только
-//! SHA-256 hex (сам токен виден один раз при создании). Личность владельца —
-//! СНИМОК на момент создания (uid/username/имя/роль), поэтому аутентификация по
-//! токену не ходит в справочник пользователей. Резолвер (`ApiTokenResolver`)
-//! подключается в ядро — экстрактор `CurrentUser` принимает bearer, когда cookie
-//! нет.
+//! Present the token as `Authorization: Bearer svod_…`; only its SHA-256 hex is stored in the
+//! database (the token itself is shown once, at creation). The owner's identity is a SNAPSHOT taken
+//! at creation (uid/username/name/role), so token authentication does not query the user directory.
+//! The resolver (`ApiTokenResolver`) plugs into the core — the `CurrentUser` extractor accepts a
+//! bearer token when no cookie is present.
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -23,14 +22,14 @@ use crate::AuthCtx;
 use crate::store::{ApiToken, ApiTokenNew, ApiTokenRepo};
 use std::sync::Arc;
 
-/// Область токена: всё, что может владелец.
+/// Token scope: everything available to the owner.
 pub const SCOPE_FULL: &str = "full";
-/// Токен с доступом только к созданию и правке собственных черновиков.
-/// Доступные маршруты определяет приложение.
+/// Token with access only to creating and editing one's own drafts. The application determines
+/// which routes are available.
 pub const SCOPE_DRAFTS: &str = "drafts";
 
-/// SHA-256 hex от строки токена (ручное hex-кодирование — как в handlers.rs,
-/// без внешнего крейта `hex`). Публичный: по нему продукт находит токен запроса.
+/// SHA-256 hex of the token string (manual hex encoding, as in handlers.rs, without the external
+/// `hex` crate). Public: the application uses it to look up the request token.
 pub fn hash_token(plaintext: &str) -> String {
     Sha256::digest(plaintext.as_bytes())
         .iter()
@@ -38,33 +37,34 @@ pub fn hash_token(plaintext: &str) -> String {
         .collect()
 }
 
-/// Сгенерировать новый plaintext-токен `mytask_<256 бит hex>`.
-fn gen_plaintext() -> String {
+/// Generate a new plaintext `svod_<256-bit hex>` token.
+pub(crate) fn gen_plaintext() -> String {
     format!(
-        "mytask_{}{}",
+        "{}{}{}",
+        svod_kernel::session::API_TOKEN_PREFIX,
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     )
 }
 
-/// Разобрать срок жизни (`30d`/`90d`/`365d`/`Nd`) в момент истечения от now.
-/// Пусто/None — бессрочный. Некорректное значение — ошибка.
+/// Parse the lifetime (`30d`/`90d`/`365d`/`Nd`) into an expiration time from now. Empty/None — no
+/// expiration. Invalid value — error.
 fn expires_from(spec: Option<&str>, now: Timestamp) -> ApiResult<Option<Timestamp>> {
     match spec.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) => {
             let days: i64 = s.strip_suffix('d').unwrap_or(s).parse().map_err(|_| {
-                AppError::BadRequest("expires_in: ожидается число дней, напр. 90d".into())
+                AppError::BadRequest("expires_in: expected a number of days, e.g. 90d".into())
             })?;
             if days <= 0 {
                 return Err(AppError::BadRequest(
-                    "expires_in: срок должен быть положительным".into(),
+                    "expires_in: duration must be positive".into(),
                 ));
             }
             days.checked_mul(86_400)
                 .and_then(|seconds| now.checked_add(SignedDuration::from_secs(seconds)).ok())
                 .map(Some)
-                .ok_or_else(|| AppError::BadRequest("expires_in: срок слишком велик".into()))
+                .ok_or_else(|| AppError::BadRequest("expires_in: duration is too long".into()))
         }
     }
 }
@@ -73,17 +73,17 @@ fn expires_from(spec: Option<&str>, now: Timestamp) -> ApiResult<Option<Timestam
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateApiTokenRequest {
-    /// Метка токена, например «Импорт отчётов».
+    /// Token label, for example “Report import”.
     pub name: String,
-    /// Срок жизни: `30d`/`90d`/`365d`. Пусто — бессрочный.
+    /// Lifetime: `30d`/`90d`/`365d`. Empty — no expiration.
     #[serde(default)]
     pub expires_in: Option<String>,
-    /// Область: `full` (по умолчанию) или `drafts` — только черновики.
+    /// Scope: `full` (default) or `drafts` — drafts only.
     #[serde(default)]
     pub scope: Option<String>,
 }
 
-/// Представление токена без секрета (для списка/управления).
+/// Token representation without the secret (for listing/management).
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiTokenView {
@@ -95,15 +95,15 @@ pub struct ApiTokenView {
     pub expires_at: Option<Timestamp>,
     #[schema(value_type = String, format = DateTime)]
     pub created_at: Timestamp,
-    /// Импортированный токен не даёт доступа. Владелец может заменить его после входа.
+    /// An imported token grants no access. The owner can replace it after logging in.
     pub legacy: bool,
-    /// Последнее использование. По нему владелец нескольких токенов понимает,
-    /// какой из них сейчас в деле: секрет в базе не хранится, сравнить не с чем.
-    /// `None` — с момента появления отметки токеном не пользовались.
+    /// Last used. Owners with multiple tokens can use this to tell which one is currently in use:
+    /// the secret is not stored in the database, so there is nothing to compare. `None` — the token
+    /// has not been used since the usage timestamp was added.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub last_used_at: Option<Timestamp>,
-    /// Область: `full` или `drafts`.
+    /// Scope: `full` or `drafts`.
     pub scope: String,
 }
 
@@ -122,20 +122,20 @@ impl From<ApiToken> for ApiTokenView {
     }
 }
 
-/// Ответ создания: сам токен (виден ОДИН раз) + его представление.
+/// Creation response: the token itself (shown ONCE) plus its representation.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateApiTokenResponse {
-    /// Plaintext `mytask_…` — показывается только сейчас, больше не восстановить.
+    /// Plaintext `svod_…` — shown only now; it cannot be recovered later.
     pub token: String,
     #[serde(flatten)]
     pub view: ApiTokenView,
 }
 
-// ── Хендлеры ───────────────────────────────────────────────────────────────
+// ── Handlers ───────────────────────────────────────────────────────────────
 #[utoipa::path(
     post, path = "/api/v1/tokens", tag = "api-tokens",
-    description = "Создать API-токен (mytask_*) от своей личности. Токен виден один раз.",
+    description = "Create an API token (`svod_*`) for the current identity. The token is shown once.",
     request_body = CreateApiTokenRequest,
     responses((status = 201, body = CreateApiTokenResponse), (status = 400), (status = 401))
 )]
@@ -149,7 +149,7 @@ pub async fn create(
     }
     let name = req.name.trim().to_string();
     if name.is_empty() {
-        return Err(AppError::BadRequest("имя токена обязательно".into()));
+        return Err(AppError::BadRequest("token name is required".into()));
     }
     let expires_at = expires_from(req.expires_in.as_deref(), Timestamp::now())?;
     let scope = match req.scope.as_deref().map(str::trim) {
@@ -157,7 +157,7 @@ pub async fn create(
         Some(SCOPE_DRAFTS) => SCOPE_DRAFTS,
         Some(other) => {
             return Err(AppError::BadRequest(format!(
-                "scope: ожидается «{SCOPE_FULL}» или «{SCOPE_DRAFTS}», получено «{other}»"
+                "scope: expected “{SCOPE_FULL}” or “{SCOPE_DRAFTS}”, got “{other}”"
             )));
         }
     };
@@ -186,7 +186,7 @@ pub async fn create(
 
 #[utoipa::path(
     get, path = "/api/v1/tokens", tag = "api-tokens",
-    description = "Свои API-токены (без секретов).",
+    description = "Own API tokens (without secrets).",
     responses((status = 200, body = [ApiTokenView]), (status = 401))
 )]
 pub async fn list(
@@ -202,8 +202,8 @@ pub async fn list(
 
 #[utoipa::path(
     delete, path = "/api/v1/tokens/{id}", tag = "api-tokens",
-    description = "Отозвать свой API-токен.",
-    params(("id" = Uuid, Path, description = "uuid токена")),
+    description = "Revoke own API token.",
+    params(("id" = Uuid, Path, description = "token uuid")),
     responses((status = 204), (status = 401), (status = 404))
 )]
 pub async fn revoke(
@@ -223,9 +223,8 @@ pub async fn revoke(
 
 #[utoipa::path(
     post, path = "/api/v1/tokens/{id}/rotate", tag = "api-tokens",
-    description = "Ротировать токен: выпустить новый (виден один раз) и отозвать старый. \
-Так унаследованные (legacy) токены заменяются нативными.",
-    params(("id" = Uuid, Path, description = "uuid ротируемого токена")),
+    description = "Rotate a token: issue a replacement, display it once, and revoke the old token. This also converts legacy tokens into native tokens.",
+    params(("id" = Uuid, Path, description = "uuid of the token to rotate")),
     responses((status = 201, body = CreateApiTokenResponse), (status = 401), (status = 404))
 )]
 pub async fn rotate(
@@ -236,7 +235,8 @@ pub async fn rotate(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    // Старый токен — среди своих (по владельцу), иначе 404.
+    // The old token must be among the caller's own tokens (matched by owner); otherwise, return
+    // 404.
     let old = cx
         .api_tokens
         .list_api_tokens(&user.uid)
@@ -244,10 +244,10 @@ pub async fn rotate(
         .into_iter()
         .find(|t| t.id == id)
         .ok_or(AppError::NotFound)?;
-    // Новый токен наследует метку и срок старого, а личность берёт СВЕЖУЮ из
-    // справочника по стабильному uid. Раньше она бралась из `user` — то есть из
-    // снимка того, кто вызывает; при ротации самим токеном устаревший логин
-    // просто переезжал в новый токен и продолжал врать.
+    // The new token inherits the old token's label and lifetime, but gets a FRESH identity from the
+    // user directory using the stable uid. Previously, it was taken from `user` — that is, from the
+    // caller's snapshot; rotating with the token itself would simply carry the stale login into the
+    // new token and keep misrepresenting it.
     let fresh = svod_kernel::directory::entries_of(&cx.platform)
         .await
         .into_iter()
@@ -271,11 +271,12 @@ pub async fn rotate(
             role,
             token_hash: hash_token(&plaintext),
             expires_at: old.expires_at,
-            // Ротация меняет секрет, а не права: узкий токен остаётся узким.
+            // Rotation changes the secret, not the permissions: a restricted token stays
+            // restricted.
             scope: old.scope.clone(),
         })
         .await?;
-    // Старый отзываем — прежний секрет перестаёт действовать.
+    // Revoke the old token — its previous secret stops working.
     cx.api_tokens.delete_api_token(id, &user.uid).await?;
     Ok((
         StatusCode::CREATED,
@@ -286,12 +287,12 @@ pub async fn rotate(
     ))
 }
 
-// ── Резолвер для ядра ────────────────────────────────────────────────────────
-/// Насколько загрубляется отметка использования: чаще раза в N минут в БД не
-/// пишем. Для ответа на вопрос «каким токеном сейчас ходят» точности хватает.
+// ── Resolver for the core ────────────────────────────────────────────────────────
+/// How often to update the usage timestamp: do not write to the database more than once every N
+/// minutes. This is precise enough to answer “which token is currently in use”.
 const TOUCH_EVERY_MIN: i64 = 5;
 
-/// Bearer-токен разрешается в активную учётную запись по UUID владельца.
+/// Resolve a bearer token to an active account by the owner's UUID.
 pub struct TokenResolver {
     pub repo: Arc<dyn ApiTokenRepo>,
     pub users: Arc<dyn crate::store::UserRepo>,
@@ -312,9 +313,9 @@ impl ApiTokenResolver for TokenResolver {
         if t.legacy || t.expires_at.is_some_and(|exp| exp <= Timestamp::now()) {
             return None;
         }
-        // Отметка использования — с загрублением до TOUCH_EVERY и в фоне: она
-        // нужна человеку в настройках, а не запросу, и платить за неё записью в
-        // БД на каждый вызов API незачем.
+        // Update the usage timestamp with throttling to TOUCH_EVERY, in the background: it is for
+        // the user in settings, not for the request, and there is no need to pay for a database
+        // write on every API call.
         let now = Timestamp::now();
         let stale = t
             .last_used_at
@@ -324,17 +325,16 @@ impl ApiTokenResolver for TokenResolver {
             let id = t.id;
             tokio::spawn(async move {
                 if let Err(e) = repo.touch_api_token(id, now).await {
-                    tracing::warn!("отметка использования токена не записана: {e}");
+                    tracing::warn!("failed to record token usage: {e}");
                 }
             });
         }
-        // Личность — из справочника по стабильному uid, а НЕ из снимка в токене.
-        // Снимок делается один раз при выдаче и с тех пор врёт: у человека
-        // сменился логин — и всё, что ищется по логину, перестало находиться.
-        // Наблюдалось на проде: `/tokens` (ключ — uid) отдавал токены, а
-        // `/notifications` (ключ — логин) отдавал пустой список тому же
-        // человеку. Роль тоже обновляем: понижение в правах должно доходить до
-        // выданных токенов, иначе отобранный доступ живёт до отзыва токена.
+        // Resolve identity from the directory by stable uid, NOT from the snapshot in the token.
+        // The snapshot is taken once at issuance and becomes stale: when a person's login changes,
+        // anything looked up by login can no longer be found. Observed in production: `/tokens`
+        // (keyed by uid) returned tokens, while `/notifications` (keyed by login) returned an empty
+        // list for the same person. Update the role too: demotions must take effect for issued
+        // tokens, or revoked access remains usable until the token is revoked.
         let owner = self.users.find_local_user_by_uid(&t.user_id).await.ok()??;
         if !owner.active {
             return None;
@@ -359,7 +359,7 @@ mod tests {
         ApiTokenNew {
             user_id: user_id.into(),
             username: username.into(),
-            owner_name: "Кто-то".into(),
+            owner_name: "Someone".into(),
             name: "agent".into(),
             role: role.into(),
             token_hash: hash_token(&gen_plaintext()),
@@ -408,28 +408,28 @@ mod tests {
             users: repo.clone(),
         };
         let mut token = new_token(&uid, "old-login", "old-role");
-        token.token_hash = hash_token("mytask_expired");
+        token.token_hash = hash_token("svod_expired");
         token.expires_at = Some(Timestamp::UNIX_EPOCH);
         repo.create_api_token(token).await?;
         let mut token = new_token(&uid, "old-login", "old-role");
-        token.token_hash = hash_token("mytask_permanent");
+        token.token_hash = hash_token("svod_permanent");
         repo.create_api_token(token).await?;
         let mut token = new_token("builtin", "builtin", "admin");
-        token.token_hash = hash_token("mytask_orphaned");
+        token.token_hash = hash_token("svod_orphaned");
         repo.create_api_token(token).await?;
 
         let actual = resolver
-            .resolve("mytask_permanent", None)
+            .resolve("svod_permanent", None)
             .await
             .ok_or_else(|| anyhow::anyhow!("active owner missing"))?;
         assert_eq!(actual.uid, uid);
         assert_eq!(actual.sub, "ivanov");
         assert!(actual.role.is("member"));
-        assert!(resolver.resolve("mytask_expired", None).await.is_none());
-        assert!(resolver.resolve("mytask_orphaned", None).await.is_none());
+        assert!(resolver.resolve("svod_expired", None).await.is_none());
+        assert!(resolver.resolve("svod_orphaned", None).await.is_none());
         repo.update_local_user(user.id, user.username, user.name, None, user.role, false)
             .await?;
-        assert!(resolver.resolve("mytask_permanent", None).await.is_none());
+        assert!(resolver.resolve("svod_permanent", None).await.is_none());
         Ok(())
     }
 
@@ -493,18 +493,18 @@ mod tests {
             .await?;
         let obj = Uuid::new_v4();
         repo.remember_token_object(a.id, obj).await?;
-        repo.remember_token_object(a.id, obj).await?; // повтор — без ошибки
+        repo.remember_token_object(a.id, obj).await?; // retry — no error
         assert!(repo.token_owns_object(a.id, obj).await?);
         assert!(
             !repo.token_owns_object(b.id, obj).await?,
-            "чужой токен того же человека"
+            "another person's token for the same person"
         );
         assert!(!repo.token_owns_object(a.id, Uuid::new_v4()).await?);
         repo.remember_token_object(a.id, Uuid::new_v4()).await?;
         assert_eq!(
             repo.count_token_objects(a.id).await?,
             2,
-            "повтор не считается дважды"
+            "duplicate use does not count twice"
         );
         assert_eq!(repo.count_token_objects(b.id).await?, 0);
         Ok(())
@@ -515,23 +515,26 @@ mod tests {
         let repo = MemAuth::default();
         repo.create_api_token(new_token("uid-1", "badlord", "admin"))
             .await?;
-        repo.create_api_token(new_token("uid-2", "чужой", "employee"))
+        repo.create_api_token(new_token("uid-2", "someone else's", "employee"))
             .await?;
 
         let n = repo
-            .refresh_api_token_owner("uid-1", "pr0tankist", "Сергей Раскутин", "manager")
+            .refresh_api_token_owner("uid-1", "pr0tankist", "Sergey Raskutin", "manager")
             .await?;
-        assert_eq!(n, 1, "тронут только токен своего владельца");
+        assert_eq!(n, 1, "only the owner's token was touched");
 
         let mine = repo.list_api_tokens("uid-1").await?;
         assert_eq!(mine[0].username, "pr0tankist");
-        assert_eq!(mine[0].owner_name, "Сергей Раскутин");
-        // Роль тоже часть снимка: иначе понижённый администратор сохранял бы
-        // прежние права, пока ходит токеном.
+        assert_eq!(mine[0].owner_name, "Sergey Raskutin");
+        // The role is part of the snapshot too: otherwise, a demoted administrator would retain
+        // their previous permissions while using the token.
         assert_eq!(mine[0].role, "manager");
 
         let other = repo.list_api_tokens("uid-2").await?;
-        assert_eq!(other[0].username, "чужой", "чужой токен не задет");
+        assert_eq!(
+            other[0].username, "someone else's",
+            "someone else's token was not touched"
+        );
         assert_eq!(other[0].role, "employee");
         Ok(())
     }
@@ -542,7 +545,7 @@ mod tests {
         let t = repo
             .create_api_token(new_token("uid-1", "badlord", "admin"))
             .await?;
-        assert!(t.last_used_at.is_none(), "свежий токен ещё не использован");
+        assert!(t.last_used_at.is_none(), "new token has not been used yet");
 
         let at = Timestamp::now();
         repo.touch_api_token(t.id, at).await?;

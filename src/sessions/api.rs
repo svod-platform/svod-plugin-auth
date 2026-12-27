@@ -40,13 +40,17 @@ pub(crate) struct ManagedApi;
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct Filters {
-    /// active, revoked, expired или all (по умолчанию).
+    /// active, revoked, expired, or all (default).
+    #[param(pattern = "^(active|revoked|expired|all)$")]
     status: Option<String>,
-    /// Номер страницы, начиная с 1.
+    /// Page number, starting at 1.
+    #[param(minimum = 1)]
     page: Option<i32>,
-    /// От 1 до 100. По умолчанию 25.
+    /// From 1 to 100. Defaults to 25.
+    #[param(minimum = 1, maximum = 100)]
     limit: Option<i32>,
-    /// last_seen:desc, last_seen:asc, created_at:desc или created_at:asc.
+    /// last_seen:desc, last_seen:asc, created_at:desc, or created_at:asc.
+    #[param(pattern = "^(last_seen|created_at):(asc|desc)$")]
     sort: Option<String>,
 }
 
@@ -57,15 +61,25 @@ struct SessionView {
     current: bool,
     status: String,
     method: String,
+    #[schema(format = DateTime)]
     created_at: String,
+    #[schema(format = DateTime)]
     last_seen_at: String,
+    #[schema(format = DateTime)]
     expires_at: String,
+    #[schema(required = true, format = DateTime)]
     revoked_at: Option<String>,
+    #[schema(required = true)]
     revoke_reason: Option<String>,
+    #[schema(required = true)]
     ip: Option<String>,
+    #[schema(required = true)]
     user_agent: Option<String>,
+    #[schema(required = true)]
     device: Option<String>,
+    #[schema(required = true)]
     timezone: Option<String>,
+    #[schema(required = true)]
     location: Option<SessionLocation>,
 }
 
@@ -93,8 +107,13 @@ fn current(ext: Option<Extension<Current>>) -> ApiResult<Current> {
 }
 
 #[utoipa::path(get, path="/api/v1/me/sessions",tag="auth", params(Filters),
-    description="Сессии и устройства текущего пользователя. Идентификаторы не дают доступа к сессии.",
-    responses((status=200,body=SessionPage),(status=400),(status=401)))]
+    description="Sessions and devices for the current user. The identifiers do not grant access to a session.",
+    responses(
+        (status=200,body=SessionPage),
+        (status=400,description="Invalid filter or page number",
+            content((String="text/plain"),(svod_kernel::error::ErrorBody="application/json"))),
+        (status=401)
+    ))]
 async fn list(
     State(cx): State<AuthCtx>,
     ext: Option<Extension<Current>>,
@@ -108,9 +127,7 @@ async fn list(
         || page < 1
         || !matches!(status, "all" | "active" | "revoked" | "expired")
     {
-        return Err(AppError::BadRequest(
-            "Проверьте status, page и limit".into(),
-        ));
+        return Err(AppError::BadRequest("Check status, page, and limit".into()));
     }
     let order = match q.sort.as_deref().unwrap_or("last_seen:desc") {
         "last_seen:desc" => "last_seen_at DESC",
@@ -118,9 +135,7 @@ async fn list(
         "created_at:desc" => "created_at DESC",
         "created_at:asc" => "created_at ASC",
         _ => {
-            return Err(AppError::BadRequest(
-                "Недопустимый порядок сортировки".into(),
-            ));
+            return Err(AppError::BadRequest("Invalid sort order".into()));
         }
     };
     let sessions = cx.platform.require::<Sessions>();
@@ -168,7 +183,8 @@ impl Sessions {
 }
 
 #[utoipa::path(post, path = "/api/v1/auth/logout", tag = "auth",
-    description = "Завершить текущую серверную сессию.", responses((status = 200), (status = 403)))]
+    description = "End the current server-side session.",
+    responses((status = 200, headers(("Set-Cookie" = String))), (status = 403)))]
 
 pub(crate) async fn logout(
     State(cx): State<AuthCtx>,
@@ -184,8 +200,9 @@ pub(crate) async fn logout(
     Ok(sessions.policy.clear(jar))
 }
 
-#[utoipa::path(delete,path="/api/v1/me/sessions/{id}",tag="auth",params(("id"=Uuid,Path,)),
-    description="Завершить свою сессию на выбранном устройстве.",responses((status=204),(status=401),(status=403),(status=404)))]
+#[utoipa::path(delete,path="/api/v1/me/sessions/{id}",operation_id="revoke_session",tag="auth",params(("id"=Uuid,Path,)),
+    description="End your session on the selected device.",
+    responses((status=204,headers(("Set-Cookie"=String))),(status=401),(status=403),(status=404)))]
 async fn revoke(
     State(cx): State<AuthCtx>,
     ext: Option<Extension<Current>>,
@@ -211,7 +228,7 @@ async fn revoke(
     ))
 }
 
-#[utoipa::path(post,path="/api/v1/me/sessions/logout-others",tag="auth",description="Выйти на остальных устройствах.",
+#[utoipa::path(post,path="/api/v1/me/sessions/logout-others",tag="auth",description="Sign out on other devices.",
     responses((status=200,body=Terminated),(status=401),(status=403)))]
 async fn logout_others(
     State(cx): State<AuthCtx>,
@@ -227,7 +244,7 @@ async fn logout_others(
 }
 
 #[utoipa::path(delete,path="/api/v1/admin/users/{id}/sessions",tag="auth",params(("id"=Uuid,Path,)),
-    description="Администратор завершает все сессии пользователя.",responses((status=200,body=Terminated),(status=401),(status=403)))]
+    description="Administrator ends all sessions for a user.",responses((status=200,body=Terminated),(status=401),(status=403)))]
 async fn revoke_all(
     State(cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,

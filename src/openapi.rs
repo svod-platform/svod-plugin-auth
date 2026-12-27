@@ -1,11 +1,11 @@
-//! Контракты учётных записей и отдельных способов входа.
+//! Contracts for accounts and individual login methods.
 use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
     tags(
-        (name = "auth", description = "Аутентификация и профиль"),
-        (name = "setup", description = "Первичная настройка (First Setup, админ)"),
+        (name = "auth", description = "Authentication and profile"),
+        (name = "setup", description = "Initial setup (First Setup, admin)"),
     ),
     paths(
         crate::handlers::me, crate::handlers::set_my_avatar,
@@ -46,6 +46,7 @@ pub(crate) struct CoreApi;
         crate::dto::RegisterInfo,
         crate::dto::RegisterRequest,
         crate::dto::ForgotPasswordRequest,
+        crate::handlers::ForgotPasswordResponse,
         crate::password::ChangePasswordRequest,
         crate::handlers::LoginRequest,
         crate::handlers::LoginResponse

@@ -1,16 +1,15 @@
-//! Таблицы плагина: он привозит их с собой.
+//! Plugin tables: the plugin brings them along.
 //!
-//! Раньше DDL лежал в общем каталоге миграций продукта — плагин был
-//! несамодостаточен, и новый проект на платформе вынужден был копировать чужие
-//! миграции целиком, вместе с таблицами, которые ему не нужны.
+//! Previously, the DDL lived in the product's shared migrations directory, making the plugin
+//! non-self-contained. A new platform project had to copy all the unrelated migrations, including
+//! tables it did not need.
 //!
-//! **Существующие таблицы не пересоздаются.** Первая миграция помечена
-//! отметкой-признаком: если таблица уже есть (её создали общие миграции), она
-//! отмечается как применённая и НЕ выполняется. В новом проекте, где таблиц
-//! нет, плагин создаёт их сам — ради этого перенос и делается.
+//! **Existing tables are not recreated.** The first migration is a marker: if the table already
+//! exists (created by shared migrations), it is marked as applied and NOT run. In a new project
+//! without these tables, the plugin creates them itself—that is the reason for the move.
 use svod_kernel::migrations::Migration;
 
-/// Учётные записи, журнал входов, второй фактор, приглашения и роли OIDC.
+/// Accounts, sign-in log, second factor, invitations, and OIDC roles.
 pub const MIGRATIONS: &[Migration] = &[Migration::baseline(
     "2026-07-26-000000_auth_tables",
     "local_users",
@@ -92,9 +91,9 @@ ALTER TABLE ONLY oidc_role_grants
 ALTER TABLE ONLY oidc_role_grants
     ADD CONSTRAINT oidc_role_grants_username_key UNIQUE (username);",
     ),
-    // Долгоживущие API-токены (`mytask_*`) для агентов/интеграций. Личность
-    // владельца хранится снимком (uid/username/name/role) на момент создания —
-    // auth-путь не ходит в справочник пользователей.
+    // Long-lived API tokens (`svod_*`) for agents and integrations. The owner's identity is stored
+    // as a snapshot (uid/username/name/role) from creation time; the auth path does not query the
+    // user directory.
     Migration::new(
         "2026-08-03-000000_api_tokens",
         "CREATE TABLE api_tokens (
@@ -113,38 +112,38 @@ ALTER TABLE ONLY oidc_role_grants
 CREATE UNIQUE INDEX idx_api_tokens_hash ON api_tokens USING btree (token_hash);
 CREATE INDEX idx_api_tokens_user ON api_tokens USING btree (user_id);",
     ),
-    // Аватар пользователя (ключ/URL картинки в общем хранилище). Nullable —
-    // у большинства учёток аватара нет, фронт показывает инициалы.
+    // User avatar (image key/URL in shared storage). Nullable—most accounts have no avatar, so the
+    // frontend shows initials.
     Migration::new(
         "2026-08-08-000000_local_users_avatar",
         "ALTER TABLE local_users ADD COLUMN IF NOT EXISTS avatar_url text;",
     ),
-    // Часовой пояс человека (IANA, напр. Europe/Moscow). Nullable — у старых
-    // учёток его нет, тогда считаем по умолчанию сервера.
+    // The person's time zone (IANA, e.g. Europe/Moscow). Nullable—older accounts have none, in
+    // which case the server's default is used.
     //
-    // Зачем поясу жить НА СЕРВЕРЕ, а не только на экране: напоминания о сроках
-    // считают КАЛЕНДАРНЫЕ сутки («срок сегодня», «срок завтра»), а календарь у
-    // каждого свой. Пока пояс лежал в localStorage браузера, обход мерил всех
-    // одним сдвигом — и у тех, кто не в нём, слова расходились с их же датой.
+    // Why the time zone must live ON THE SERVER, not just in the UI: deadline reminders use
+    // CALENDAR days (“due today,” “due tomorrow”), and each person has their own calendar. While
+    // the time zone was in browser localStorage, the scan used one offset for everyone, so the
+    // wording disagreed with the date shown to users in other time zones.
     Migration::new(
         "2026-08-22-000000_local_users_timezone",
         "ALTER TABLE local_users ADD COLUMN IF NOT EXISTS timezone text;",
     ),
-    // Пометка «унаследованный» токен: перенесён из прежней системы. Работает,
-    // но в интерфейсе просит ротацию; после ротации заменяется нативным.
+    // Marks a token as “inherited”: migrated from the previous system. It works, but the UI prompts
+    // the owner to rotate it; after rotation, it is replaced with a native token.
     Migration::new(
         "2026-08-08-000001_api_tokens_legacy",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS legacy boolean DEFAULT false NOT NULL;",
     ),
-    // Отметка последнего использования. Без неё владелец нескольких токенов не
-    // может ответить на простой вопрос «а какой из них сейчас работает» —
-    // секрет в базе не хранится, сравнить не с чем.
+    // Last-used timestamp. Without it, an owner with multiple tokens cannot answer the simple
+    // question “which one is currently working?” The secret is not stored in the database, so there
+    // is nothing to compare against.
     Migration::new(
         "2026-08-11-000000_api_tokens_last_used",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS last_used_at timestamp with time zone;",
     ),
-    // Токен `drafts` создаёт черновики от имени пользователя и может менять
-    // только те объекты, которые создал сам.
+    // The `drafts` token creates drafts on behalf of the user and can modify only objects it
+    // created itself.
     Migration::new(
         "2026-11-13-000000_api_tokens_scope",
         "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS scope text DEFAULT 'full' NOT NULL;
@@ -155,8 +154,8 @@ CREATE TABLE IF NOT EXISTS api_token_objects (
     CONSTRAINT api_token_objects_pkey PRIMARY KEY (token_id, object_id)
 );",
     ),
-    // Старые сроки за пределами Jiff не читаются. Берём Timestamp::MAX,
-    // усечённый до микросекунд PostgreSQL.
+    // Older deadlines outside Jiff's range cannot be represented. Use Timestamp::MAX, truncated to
+    // PostgreSQL microseconds.
     Migration::new(
         "2026-12-14-000000_api_tokens_expiry_jiff",
         "UPDATE api_tokens
@@ -202,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "требуется изолированный PostgreSQL (SVOD_TEST_DATABASE_URL)"]
+    #[ignore = "an isolated PostgreSQL instance is required (SVOD_TEST_DATABASE_URL)"]
     fn clamps_legacy_api_token_expiry_in_postgres() -> anyhow::Result<()> {
         let url = std::env::var("SVOD_TEST_DATABASE_URL")?;
         tokio::runtime::Builder::new_current_thread()

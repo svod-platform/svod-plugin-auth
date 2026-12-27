@@ -1,4 +1,4 @@
-//! Профили, каталог пользователей и операции с учётными записями.
+//! Profiles, user directory, and account operations.
 use crate::{
     AuthCtx,
     geoip::{ClientIp, SessionLocation},
@@ -21,7 +21,7 @@ use svod_kernel::domain::access::Role;
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
 
-/// Разрешён ли вход по паролю, если продукт подключил PasswordPlugin.
+/// Whether password login is allowed when the application has enabled PasswordPlugin.
 pub fn local_login_enabled() -> bool {
     !svod_kernel::config::flag("DISABLE_LOCAL_LOGIN")
 }
@@ -38,19 +38,21 @@ pub struct UserInfo {
     pub username: String,
     pub name: String,
     pub role: String,
-    /// Email из справочника (встроенные аккаунты) или БД (локальные) — может
-    /// отсутствовать. Наружу отдаётся только авторизованным (см. me/users).
+    /// Email from the directory (built-in accounts) or the database (local accounts); may be
+    /// absent. Exposed only to authorized users (see me/users).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub email: Option<String>,
-    /// Аватар (ключ/URL в общем хранилище); None — фронт рисует инициалы.
+    /// Avatar (key/URL in shared storage); None means the frontend displays initials.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub avatar_url: Option<String>,
-    /// Часовой пояс (IANA), как он записан в учётке. Пусто — не задан.
+    /// Timezone (IANA), as stored in the account. Empty means unset.
     ///
-    /// Отдаём наружу, чтобы браузер понимал: сообщать ли серверу свой
-    /// определённый пояс. Иначе выбор, сделанный на одном устройстве, затирался
-    /// бы определением с другого.
+    /// Expose this so the browser knows whether to report its detected timezone to the server.
+    /// Otherwise, a choice made on one device could be overwritten by detection on another.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub timezone: Option<String>,
 }
 
@@ -61,15 +63,16 @@ pub struct SessionInfo {
     pub user: UserInfo,
     pub uid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub session_location: Option<SessionLocation>,
 }
 
-/// Идентификатор и подписи роли из `RoleModel`. Клиент показывает подписи
-/// из этого справочника, не подменяя незнакомые роли значением по умолчанию.
+/// Role ID and labels from `RoleModel`. The client displays labels from this directory and does not
+/// replace unknown roles with a default.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleInfo {
-    /// Идентификатор роли — он же приходит в `/me` и в адресатах событий.
+    /// Role ID, also returned in `/me` and in event recipients.
     pub id: String,
     pub label_ru: String,
     pub label_en: String,
@@ -77,15 +80,15 @@ pub struct RoleInfo {
 
 #[utoipa::path(
     get, path = "/api/v1/roles", tag = "auth",
-    description = "Состав ролей этой установки: идентификаторы и подписи.",
+    description = "Roles configured for this installation: IDs and labels.",
     responses((status = 200, body = [RoleInfo]))
 )]
 pub async fn roles(
     State(_cx): State<AuthCtx>,
     CurrentUser(user): CurrentUser,
 ) -> Json<Vec<RoleInfo>> {
-    // Справочник открыт всем, включая гостя: подписи ролей не тайна, а экрану
-    // входа и админке они нужны до того, как человек вошёл.
+    // The directory is public, including to guests: role labels are not secret, and the login
+    // screen and admin UI need them before a user signs in.
     let Some(model) = user.model.as_deref() else {
         return Json(Vec::new());
     };
@@ -102,22 +105,23 @@ pub async fn roles(
     )
 }
 
-/// Ответ входа: либо пользователь (вход завершён), либо требование второго фактора.
+/// Login response: either a user (login complete) or a second-factor challenge.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub user: Option<UserInfo>,
     pub two_factor_required: bool,
 }
 
-/// Код второго фактора (из приложения или резервный).
+/// Second-factor code (from an authenticator app or a recovery code).
 #[derive(Deserialize, ToSchema)]
 pub struct TotpCodeRequest {
     pub code: String,
 }
 
-/// Данные для добавления TOTP в приложение (QR + ручной ввод).
+/// Data for adding TOTP to an authenticator app (QR code + manual entry).
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TotpSetupResponse {
@@ -126,7 +130,7 @@ pub struct TotpSetupResponse {
     pub secret: String,
 }
 
-/// Статус 2FA пользователя.
+/// User's 2FA status.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TotpStatusResponse {
@@ -134,7 +138,7 @@ pub struct TotpStatusResponse {
     pub recovery_remaining: i64,
 }
 
-/// Резервные коды, выданные один раз при включении 2FA.
+/// Recovery codes, issued once when 2FA is enabled.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TotpEnableResponse {
@@ -180,7 +184,7 @@ pub(crate) fn agent(headers: &HeaderMap) -> (Option<String>, Option<String>, Opt
     (ua, browser, os)
 }
 
-/// Сгенерировать читаемые резервные коды (формат XXXX-XXXX).
+/// Generate readable recovery codes (format XXXX-XXXX).
 fn gen_recovery_codes(n: usize) -> Vec<String> {
     (0..n)
         .map(|_| {
@@ -190,7 +194,7 @@ fn gen_recovery_codes(n: usize) -> Vec<String> {
         .collect()
 }
 
-/// Нормализованный sha256-хэш резервного кода (регистр/дефисы не важны).
+/// Normalized sha256 hash of a recovery code (case and hyphens do not matter).
 pub(crate) fn hash_recovery(code: &str) -> String {
     let norm = code.trim().to_uppercase().replace('-', "");
     Sha256::digest(norm.as_bytes())
@@ -201,7 +205,7 @@ pub(crate) fn hash_recovery(code: &str) -> String {
 
 #[utoipa::path(
     get, path = "/api/v1/auth/totp/status", tag = "auth",
-    description = "Статус 2FA текущего пользователя (включена ли, сколько резервных кодов осталось).",
+    description = "Current user's 2FA status (whether enabled and how many recovery codes remain).",
     responses((status = 200, body = TotpStatusResponse), (status = 401))
 )]
 pub async fn totp_status(
@@ -225,7 +229,7 @@ pub async fn totp_status(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/totp/setup", tag = "auth",
-    description = "Начать подключение 2FA: сгенерировать секрет и QR (ещё не включает).",
+    description = "Start 2FA setup: generate a secret and QR code (does not enable 2FA yet).",
     responses((status = 200, body = TotpSetupResponse), (status = 400), (status = 401))
 )]
 pub async fn totp_setup(
@@ -237,7 +241,7 @@ pub async fn totp_setup(
     }
     if matches!(cx.totp_repo.get_user_totp(&user.sub).await?, Some(t) if t.enabled) {
         return Err(AppError::BadRequest(
-            "Двухфакторная уже включена — сначала отключите её".into(),
+            "Two-factor authentication is already enabled — disable it first".into(),
         ));
     }
     let secret = crate::totp::generate_secret_b32();
@@ -250,7 +254,7 @@ pub async fn totp_setup(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/totp/enable", tag = "auth",
-    description = "Подтвердить код и включить 2FA. Возвращает резервные коды (показываются один раз).",
+    description = "Verify the code and enable 2FA. Returns recovery codes (shown once).",
     request_body = TotpCodeRequest,
     responses((status = 200, body = TotpEnableResponse), (status = 400), (status = 401))
 )]
@@ -266,9 +270,9 @@ pub async fn totp_enable(
         .totp_repo
         .get_user_totp(&user.sub)
         .await?
-        .ok_or_else(|| AppError::BadRequest("Сначала начните настройку 2FA".into()))?;
+        .ok_or_else(|| AppError::BadRequest("Start 2FA setup first".into()))?;
     if !crate::totp::verify(&t.secret, &req.code) {
-        return Err(AppError::BadRequest("Неверный код".into()));
+        return Err(AppError::BadRequest("Invalid code".into()));
     }
     cx.totp_repo
         .set_user_totp(&user.sub, &t.secret, true)
@@ -283,7 +287,7 @@ pub async fn totp_enable(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/totp/disable", tag = "auth",
-    description = "Отключить 2FA (нужен действующий код из приложения или резервный код).",
+    description = "Disable 2FA (requires a valid authenticator code or recovery code).",
     request_body = TotpCodeRequest,
     responses((status = 204), (status = 400), (status = 401))
 )]
@@ -306,7 +310,7 @@ pub async fn totp_disable(
             .consume_recovery_code(&user.sub, &hash_recovery(&req.code))
             .await?;
     if !ok {
-        return Err(AppError::BadRequest("Неверный код".into()));
+        return Err(AppError::BadRequest("Invalid code".into()));
     }
     cx.totp_repo.delete_user_totp(&user.sub).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -314,7 +318,7 @@ pub async fn totp_disable(
 
 #[utoipa::path(
     get, path = "/api/v1/auth/register/{token}", tag = "auth",
-    description = "Проверка ссылки регистрации: роль и срок, если ссылка действительна.",
+    description = "Validate a registration link: role and expiry, if the link is valid.",
     params(("token" = String, Path,)),
     responses((status = 200, body = RegisterInfo), (status = 400), (status = 404), (status = 409))
 )]
@@ -328,10 +332,10 @@ pub async fn register_info(
         .await?
         .ok_or(AppError::NotFound)?;
     if t.used_at.is_some() {
-        return Err(AppError::Conflict("Ссылка уже использована".into()));
+        return Err(AppError::Conflict("Link has already been used".into()));
     }
     if t.expires_at <= Timestamp::now() {
-        return Err(AppError::BadRequest("Срок действия ссылки истёк".into()));
+        return Err(AppError::BadRequest("Link has expired".into()));
     }
     Ok(Json(RegisterInfo {
         role: t.role,
@@ -341,10 +345,18 @@ pub async fn register_info(
 
 #[utoipa::path(
     post, path = "/api/v1/auth/register/{token}", tag = "auth",
-    description = "Регистрация по одноразовой ссылке: пользователь задаёт логин/имя/пароль; роль берётся из ссылки. Ставит cookie-сессию.",
-    params(("token" = String, Path,)),
+    description = "Register using a single-use link: the user sets a login/name/password; the role comes from the link. Sets a session cookie.",
+    params(("token" = String, Path), ("User-Agent" = Option<String>, Header)),
     request_body = RegisterRequest,
-    responses((status = 200, body = UserInfo), (status = 400), (status = 409))
+    responses(
+        (status = 200, body = UserInfo, headers(("Set-Cookie" = String))),
+        (status = 400, description = "Invalid link, malformed JSON, or invalid registration fields",
+            content((String = "text/plain"), (svod_kernel::error::ErrorBody = "application/json"))),
+        (status = 401), (status = 409),
+        (status = 413, body = String, content_type = "text/plain"),
+        (status = 415, body = String, content_type = "text/plain"),
+        (status = 422, body = String, content_type = "text/plain")
+    )
 )]
 pub async fn register(
     State(cx): State<AuthCtx>,
@@ -357,22 +369,20 @@ pub async fn register(
     let username = norm_username(&req.username)?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
-        return Err(AppError::BadRequest("Имя обязательно".into()));
+        return Err(AppError::BadRequest("Name is required".into()));
     }
-    // Почта необязательна; пустую строку не сохраняем. Нормализуем к нижнему регистру.
+    // Email is optional; do not save an empty string. Normalize to lowercase.
     let email = req
         .email
         .as_deref()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    // Атомарно занимаем токен (одноразовость + срок). Роль берём из токена.
+    // Atomically claim the token (single use + expiry). Get the role from the token.
     let role_key = cx
         .registration
         .reserve_registration_token(&token, &username)
         .await?
-        .ok_or_else(|| {
-            AppError::BadRequest("Ссылка недействительна, уже использована или истекла".into())
-        })?;
+        .ok_or_else(|| AppError::BadRequest("Link is invalid, already used, or expired".into()))?;
     let role = Role::new(role_key.clone());
     let password_hash = match crate::PasswordPolicy::for_new_user(&cx, req.password).await {
         Ok(hash) => hash,
@@ -389,7 +399,7 @@ pub async fn register(
             email,
             role: role_key,
             password_hash,
-            created_by: "регистрация по ссылке".into(),
+            created_by: "sign-up by link".into(),
         })
         .await;
     match created {
@@ -401,7 +411,7 @@ pub async fn register(
             Ok((jar, Json(info(&u.username, &u.name, role, u.email))))
         }
         Err(e) => {
-            // Логин занят / иная ошибка — освобождаем токен, чтобы ссылка не «сгорела».
+            // Login is taken / other error — release the token so the link is not “burned”.
             let _ = cx.registration.release_registration_token(&token).await;
             Err(e)
         }
@@ -418,7 +428,7 @@ mod role_tests {
         let model = RoleModel {
             roles: vec![RoleDef {
                 id: "operator",
-                label_ru: "Оператор",
+                label_ru: "Operator",
                 label_en: "Operator",
                 caps: &[caps::ADMIN],
                 clearance: 1,
@@ -442,19 +452,24 @@ fn admin_audience(model: Option<&svod_kernel::authz::RoleModel>) -> Vec<String> 
         .collect()
 }
 
-/// Заявка на сброс пароля: пользователь оставляет свою почту, администраторы
-/// получают уведомление и сбрасывают пароль вручную (автосброс — позже). Ответ
-/// всегда обобщённый — не раскрываем, есть ли такой пользователь.
+#[derive(Serialize, ToSchema)]
+pub struct ForgotPasswordResponse {
+    ok: bool,
+}
+
+/// Password reset request: the user submits their email address, and administrators are notified
+/// and reset the password manually (automatic reset later). The response is always generic — do not
+/// reveal whether such a user exists.
 #[utoipa::path(
     post, path = "/api/v1/auth/forgot-password", tag = "auth",
-    description = "Заявка на сброс пароля по почте; администраторы получают уведомление.",
+    description = "Request a password reset by email; administrators are notified.",
     request_body = ForgotPasswordRequest,
-    responses((status = 200))
+    responses((status = 200, body = ForgotPasswordResponse))
 )]
 pub async fn forgot_password(
     State(cx): State<AuthCtx>,
-    Json(req): Json<crate::dto::ForgotPasswordRequest>,
-) -> ApiResult<Json<serde_json::Value>> {
+    Json(req): Json<ForgotPasswordRequest>,
+) -> ApiResult<Json<ForgotPasswordResponse>> {
     let email = req.email.trim().to_lowercase();
     if !email.is_empty() {
         let users = cx.users.list_local_users().await.unwrap_or_default();
@@ -465,17 +480,17 @@ pub async fn forgot_password(
         let who = matched
             .map(|u| format!("{} ({email})", u.username))
             .unwrap_or_else(|| email.clone());
-        // Событие, а не запись в чужую таблицу: КОМУ показать и как доставить
-        // (в интерфейсе, письмом) — дело плагина уведомлений. Раньше вход сам
-        // собирал список администраторов и писал строки в его хранилище, то
-        // есть зависел от него компиляцией.
+        // An event, not a row in another plugin's table: WHICH users to show it to and how to
+        // deliver it (in the UI, by email) are the notification plugin's concern. Previously, login
+        // looked up the administrator list itself and wrote rows to that plugin's storage, creating
+        // a compile-time dependency on it.
         let mut ev = svod_kernel::events::Event::admin(
             "auth",
             "password_reset_request".into(),
             who.clone(),
             utc_rfc3339(Timestamp::now()),
         );
-        ev.message = format!("Запрос на сброс пароля: {who}");
+        ev.message = format!("Password reset request: {who}");
         ev.audience_roles = admin_audience(
             cx.platform
                 .get::<svod_kernel::authz::RoleModel>()
@@ -488,12 +503,12 @@ pub async fn forgot_password(
             matched.is_some()
         );
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(ForgotPasswordResponse { ok: true }))
 }
 
 #[utoipa::path(
     get, path = "/api/v1/me", tag = "auth",
-    description = "Текущий пользователь сессии (профиль и роль); 401 для гостя.",
+    description = "Current session user (profile and role); 401 for a guest.",
     responses((status = 200, body = SessionInfo), (status = 401))
 )]
 pub async fn me(
@@ -526,8 +541,8 @@ pub async fn me(
     }))
 }
 
-/// Справочник учёток (для выбора при выдаче персонального доступа и т.п.).
-/// Только для авторизованных (внешних пользователей нет — заказчик подтвердил).
+/// Account directory (for selection when granting personal access, etc.). Authorized users only (no
+/// external users; confirmed by the customer).
 #[utoipa::path(
     get, path = "/api/v1/users", tag = "auth",
     responses((status = 200, body = [UserInfo]), (status = 401))
@@ -548,7 +563,7 @@ pub async fn users(
                 role: u.role,
                 email: u.email.filter(|e| !e.trim().is_empty()),
                 avatar_url: u.avatar_url.filter(|a| !a.trim().is_empty()),
-                // Чужой пояс в общем списке не нужен и наружу не идёт.
+                // Other users' timezones are not needed in the shared list and are not exposed.
                 timezone: None,
             });
         }
@@ -556,11 +571,11 @@ pub async fn users(
     Ok(Json(list))
 }
 
-/// Профиль коллеги по логину (для авторизованных). Идентичность на проводе —
-/// username, поэтому и профиль по username, а не по внутреннему uid.
+/// View a colleague’s profile by username (for authenticated users). The identity sent over the
+/// wire is the username, so look up the profile by username rather than internal uid.
 #[utoipa::path(
     get, path = "/api/v1/users/{username}", tag = "auth",
-    params(("username" = String, Path, description = "логин пользователя")),
+    params(("username" = String, Path, description = "user login")),
     responses((status = 200, body = UserInfo), (status = 401), (status = 404))
 )]
 pub async fn user_profile(
@@ -591,26 +606,26 @@ pub async fn user_profile(
     Err(AppError::NotFound)
 }
 
-/// Тело запроса смены собственного часового пояса.
+/// Request body for changing the current user’s time zone.
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TimeZoneRequest {
-    /// IANA-имя пояса (`Europe/Moscow`). Пусто/None — снять, считать по умолчанию.
+    /// IANA time zone name (`Europe/Moscow`). Empty/None — remove it and use the default.
     #[serde(default)]
     pub timezone: Option<String>,
 }
 
-/// Задать/снять свой часовой пояс.
+/// Set or clear the current user’s time zone.
 ///
-/// Пояс нужен НЕ экрану — экран и так знает пояс устройства. Он нужен фоновым
-/// работам: напоминания о сроках считают календарные сутки («срок завтра»), а
-/// календарь у каждого свой. Пока пояс жил только в localStorage браузера,
-/// обход мерил всех одним сдвигом.
+/// The time zone is NOT needed by the UI—the UI already knows the device’s time zone. Background
+/// jobs need it: deadline reminders count calendar days (“due tomorrow”), and each user has their
+/// own calendar. While the time zone lived only in browser localStorage, the job treated everyone
+/// as having the same offset.
 #[utoipa::path(
     put, path = "/api/v1/me/timezone", tag = "auth",
-    description = "Задать/снять свой часовой пояс (IANA).",
+    description = "Set or clear the current user’s IANA time zone.",
     request_body = TimeZoneRequest,
-    responses((status = 200), (status = 400), (status = 401))
+    responses((status = 204), (status = 400), (status = 401), (status = 404))
 )]
 pub async fn set_my_timezone(
     State(cx): State<AuthCtx>,
@@ -620,8 +635,9 @@ pub async fn set_my_timezone(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    let id = uuid::Uuid::parse_str(&user.uid)
-        .map_err(|_| AppError::BadRequest("пояс доступен только локальным учёткам".into()))?;
+    let id = uuid::Uuid::parse_str(&user.uid).map_err(|_| {
+        AppError::BadRequest("timezone is available only for local accounts".into())
+    })?;
     let tz = parse_timezone(req.timezone.as_deref())?;
     if !cx.users.set_local_user_timezone(id, tz).await? {
         return Err(AppError::NotFound);
@@ -633,34 +649,33 @@ fn parse_timezone(timezone: Option<&str>) -> ApiResult<Option<String>> {
     let Some(name) = timezone.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    // Сверяем точное имя из встроенной базы: Jiff ищет без учёта регистра.
+    // Check the exact name against the built-in database: Jiff performs a case-insensitive lookup.
     if !TimeZoneDatabase::bundled()
         .available()
         .any(|id| id.as_str() == name)
     {
-        return Err(AppError::BadRequest(format!(
-            "неизвестный часовой пояс: {name}"
-        )));
+        return Err(AppError::BadRequest(format!("unknown time zone: {name}")));
     }
     Ok(Some(name.to_owned()))
 }
 
-/// Тело запроса смены собственного аватара.
+/// Request body for changing the current user’s avatar.
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AvatarRequest {
-    /// Ключ/URL картинки из общего загрузчика (`/api/v1/uploads/…`). Пусто/None — снять аватар.
+    /// Image key/URL from the shared upload service (`/api/v1/uploads/…`). Empty/None — remove the
+    /// avatar.
     #[serde(default)]
     pub avatar_url: Option<String>,
 }
 
-/// Установить/снять собственный аватар. Только локальные учётки (у встроенных
-/// демо-аккаунтов нет строки в БД). Путь — по uid текущей сессии.
+/// Set or clear the current user’s avatar. Local accounts only (built-in demo accounts have no
+/// database row). The path is based on the current session’s uid.
 #[utoipa::path(
     put, path = "/api/v1/me/avatar", tag = "auth",
-    description = "Задать/снять свой аватар (ключ из общего загрузчика).",
+    description = "Set or clear the current user’s avatar (key from the shared upload service).",
     request_body = AvatarRequest,
-    responses((status = 200, body = UserInfo), (status = 400), (status = 401))
+    responses((status = 200, body = UserInfo), (status = 400), (status = 401), (status = 404))
 )]
 pub async fn set_my_avatar(
     State(cx): State<AuthCtx>,
@@ -670,10 +685,10 @@ pub async fn set_my_avatar(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    // uid локальной учётки = её id (uuid). Встроенные аккаунты (uid = логин) не
-    // редактируемы — у них нет строки в local_users.
+    // A local account’s uid is its id (uuid). Built-in accounts (uid = login) cannot be edited;
+    // they have no row in local_users.
     let id = uuid::Uuid::parse_str(&user.uid)
-        .map_err(|_| AppError::BadRequest("аватар доступен только локальным учёткам".into()))?;
+        .map_err(|_| AppError::BadRequest("avatar is available only for local accounts".into()))?;
     let avatar = req
         .avatar_url
         .map(|s| s.trim().to_string())
@@ -699,6 +714,72 @@ pub async fn set_my_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, to_value};
+    use utoipa::OpenApi;
+
+    #[test]
+    fn auth_profile_contract_flattens_user_and_omits_absent_fields() -> anyhow::Result<()> {
+        let session = SessionInfo {
+            user: UserInfo {
+                username: "reader".into(),
+                name: "Reader".into(),
+                role: "reader".into(),
+                email: None,
+                avatar_url: None,
+                timezone: None,
+            },
+            uid: "session-user-id".into(),
+            session_location: None,
+        };
+        assert_eq!(
+            to_value(session)?,
+            json!({"username": "reader", "name": "Reader", "role": "reader", "uid": "session-user-id"})
+        );
+
+        let api = to_value(crate::openapi::CoreApi::openapi())?;
+        let schemas = &api["components"]["schemas"];
+        let session = schemas["SessionInfo"]["allOf"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("SessionInfo must include the flattened user schema"))?;
+        assert!(
+            session
+                .iter()
+                .any(|schema| { schema["$ref"] == "#/components/schemas/UserInfo" })
+        );
+        let session_properties = session
+            .iter()
+            .find(|schema| schema["properties"]["uid"]["type"] == "string")
+            .ok_or_else(|| anyhow::anyhow!("missing session properties"))?;
+        assert_eq!(
+            session_properties["properties"]["sessionLocation"]["$ref"],
+            "#/components/schemas/SessionLocation"
+        );
+        assert_eq!(session_properties["required"], json!(["uid"]));
+
+        let profile = &schemas["UserInfo"];
+        for field in ["email", "avatarUrl", "timezone"] {
+            assert_eq!(profile["properties"][field]["type"], "string");
+        }
+        assert_eq!(profile["required"], json!(["username", "name", "role"]));
+        Ok(())
+    }
+
+    #[test]
+    fn login_challenge_contract_omits_user_without_allowing_null() -> anyhow::Result<()> {
+        let challenge = LoginResponse {
+            user: None,
+            two_factor_required: true,
+        };
+        assert_eq!(to_value(challenge)?, json!({"twoFactorRequired": true}));
+        let api = to_value(crate::openapi::PasswordApi::openapi())?;
+        let schema = &api["components"]["schemas"]["LoginResponse"];
+        assert_eq!(
+            schema["properties"]["user"]["$ref"],
+            "#/components/schemas/UserInfo"
+        );
+        assert_eq!(schema["required"], json!(["twoFactorRequired"]));
+        Ok(())
+    }
 
     #[test]
     fn timezone_preserves_case_and_aliases() -> anyhow::Result<()> {

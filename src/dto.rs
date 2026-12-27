@@ -1,39 +1,50 @@
-//! DTO плагина аутентификации (utoipa-схемы): учётки, токены регистрации,
-//! выдача ролей OIDC, журнал входов, восстановление пароля.
+//! Authentication plugin DTOs (utoipa schemas): accounts, registration tokens, OIDC role
+//! assignments, login log, password reset.
 use serde::{Deserialize, Serialize};
 use svod_kernel::datetime::utc_rfc3339;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-/// Ссылка регистрации для админки.
+/// Registration link for the admin UI.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistrationTokenView {
     pub id: Uuid,
     pub token: String,
     pub role: String,
+    #[schema(required = true)]
     pub note: Option<String>,
+    #[schema(format = DateTime)]
     pub expires_at: String,
+    #[schema(format = DateTime)]
     pub created_at: String,
     pub created_by: String,
-    /// active / used / expired
-    pub status: String,
+    pub status: RegistrationTokenStatus,
+    #[schema(required = true)]
     pub used_by: Option<String>,
 }
 
-/// Создание ссылки регистрации (роль + необязательная заметка + срок в днях).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistrationTokenStatus {
+    Active,
+    Used,
+    Expired,
+}
+
+/// Create a registration link (role + optional note + expiry in days).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTokenRequest {
     pub role: String,
     #[serde(default)]
     pub note: Option<String>,
-    /// Срок действия в днях (по умолчанию 7).
+    /// Expiry in days (defaults to 7).
     #[serde(default)]
     pub expires_days: Option<i64>,
 }
 
-/// Предназначенная роль OIDC для админки («логин → роль»).
+/// Intended OIDC role for the admin UI (“login → role”).
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OidcRoleGrantView {
@@ -48,7 +59,7 @@ pub struct OidcRoleGrantView {
     pub created_by: String,
 }
 
-/// Создание предназначенной роли OIDC (логин + роль + необязательная заметка).
+/// Create an intended OIDC role (login + role + optional note).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateOidcRoleGrantRequest {
@@ -58,15 +69,16 @@ pub struct CreateOidcRoleGrantRequest {
     pub note: Option<String>,
 }
 
-/// Проверка ссылки регистрации (публично) — что показать на странице.
+/// Validate a registration link (public): what to show on the page.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterInfo {
     pub role: String,
+    #[schema(format = DateTime)]
     pub expires_at: String,
 }
 
-/// Регистрация по ссылке (публично): пользователь задаёт логин/имя/пароль.
+/// Register using a link (public): the user sets a login/name/password.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterRequest {
@@ -77,43 +89,47 @@ pub struct RegisterRequest {
     pub password: String,
 }
 
-/// Заявка на сброс пароля (пользователь вводит свою почту).
+/// Request a password reset (the user enters their email address).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgotPasswordRequest {
     pub email: String,
 }
 
-/// Локальный пользователь для админки (без хэша пароля).
+/// Local user for the admin UI (without password hash).
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalUserView {
     pub id: Uuid,
     pub username: String,
     pub name: String,
+    #[schema(required = true)]
     pub email: Option<String>,
     pub role: String,
     pub active: bool,
     pub created_at: String,
     pub created_by: String,
-    /// `local` (вход по паролю) | `oidc` (вход через OIDC).
+    /// `local` (password login) | `oidc` (OIDC login).
     pub source: String,
-    /// Последний УСПЕШНЫЙ вход, RFC 3339. `None` — не входил ни разу.
+    /// Last SUCCESSFUL login, RFC 3339. `None` means never logged in.
     ///
-    /// `source` обозначает происхождение учётной записи, а это поле — способ
-    /// последнего входа. Например, локальный пользователь может войти через OIDC.
+    /// `source` indicates the account's origin, while this field indicates the last login method.
+    /// For example, a local user can log in through OIDC.
     #[serde(default)]
+    #[schema(required = true, format = DateTime)]
     pub last_login_at: Option<String>,
-    /// Способ последнего успешного входа: `local` | `oidc`.
+    /// Last successful login method: `local` | `oidc`.
     #[serde(default)]
+    #[schema(required = true)]
     pub last_login_method: Option<String>,
-    /// Аватар пользователя. Список в админке рисует людей теми же лицами, что и
-    /// остальной интерфейс; без этого поля там оставались одни инициалы.
+    /// User avatar. The admin list shows people with the same faces as the rest of the UI; without
+    /// this field, it would show only initials.
     #[serde(default)]
+    #[schema(required = true)]
     pub avatar_url: Option<String>,
 }
 
-/// Создание локального пользователя админом (с начальным паролем).
+/// Create a local user as an administrator (with an initial password).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUserRequest {
@@ -125,22 +141,22 @@ pub struct CreateUserRequest {
     pub password: String,
 }
 
-/// Обновление локального пользователя (имя/роль/активность + опц. логин/почта).
+/// Update a local user (name/role/active status + optional login/email).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateUserRequest {
     pub name: String,
     pub role: String,
     pub active: bool,
-    /// Новый логin (если отличается — переносим ссылки владения). Отсутствует — не меняем.
+    /// New login (if it differs, ownership links are migrated). Absent means unchanged.
     #[serde(default)]
     pub username: Option<String>,
-    /// Почта: отсутствует — не трогаем; пустая строка — очистить; иначе — установить.
+    /// Email: absent means unchanged; an empty string clears it; otherwise, set it.
     #[serde(default)]
     pub email: Option<String>,
 }
 
-/// Событие входа (для журнала безопасности в админке).
+/// Login event (for the admin security log).
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginEventView {
@@ -148,18 +164,23 @@ pub struct LoginEventView {
     pub method: String,
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub location: Option<crate::geoip::SessionLocation>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub browser: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub os: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub user_agent: Option<String>,
 }
 
-/// Смена пароля локального пользователя.
+/// Change a local user's password.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetPasswordRequest {
     pub password: String,
