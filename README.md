@@ -83,3 +83,9 @@ Prefix `SVOD_PASSWORD_`: `MIN_LENGTH=12`, `MAX_LENGTH=128`, `REQUIRE_UPPERCASE`,
 `AuthPlugin::core()` does not open a database without `GeoIpPlugin`, even if a path is specified. Trusted proxy checks, login limits, and binding a session to an IP do not depend on GeoIP.
 
 `SVOD_GEOIP_DATABASE_PATH` points to a local City database in MMDB format. If the file at this path is missing, startup fails. If the variable is unset, location lookup is disabled. `GET /api/v1/me` returns `sessionLocation` as of login; the `/api/v1/admin/users/{id}/logins` log shows `location` based on the current database. These fields are omitted for internal and unknown addresses. Behind a reverse proxy, list its IP addresses, comma-separated, in `SVOD_TRUSTED_PROXIES`. Without a trusted proxy, only the TCP connection address is used.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Applications built on SVOD may optionally include the attribution **Powered by SVOD**.
