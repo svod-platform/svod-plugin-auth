@@ -87,39 +87,6 @@ pub(crate) async fn available(State(state): State<AppState>) -> Json<oidc::AuthP
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use svod_kernel::session::SessionLayer;
-
-    struct CustomCsrf;
-
-    impl SessionLayer for CustomCsrf {
-        fn wrap(&self, app: Router, _: &AppState) -> Router {
-            app
-        }
-
-        fn csrf_transport(&self) -> Option<(&str, &str)> {
-            Some(("product_csrf", "x-product-csrf"))
-        }
-    }
-
-    #[tokio::test]
-    async fn providers_advertise_the_installed_csrf_transport() -> anyhow::Result<()> {
-        let mut platform = Platform::new();
-        platform.provide::<dyn SessionLayer>(Arc::new(CustomCsrf));
-        let Json(providers) = available(State(Arc::new(platform))).await;
-        let json = serde_json::to_value(providers)?;
-        assert_eq!(
-            json["csrf"],
-            serde_json::json!({"cookie": "product_csrf", "header": "x-product-csrf"})
-        );
-        assert_eq!(json["oidcLogoutPost"], true);
-        assert_eq!(json["credentialsChangeEndsSession"], true);
-        Ok(())
-    }
-}
-
 pub(crate) async fn install_password(platform: &mut Platform) -> anyhow::Result<()> {
     let sessions = platform
         .get::<sessions::Sessions>()
@@ -292,5 +259,38 @@ impl Plugin for OAuthPlugin {
     }
     fn openapi(&self) -> Option<Document> {
         Some(oauth::OAuthApi::openapi())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use svod_kernel::session::SessionLayer;
+
+    struct CustomCsrf;
+
+    impl SessionLayer for CustomCsrf {
+        fn wrap(&self, app: Router, _: &AppState) -> Router {
+            app
+        }
+
+        fn csrf_transport(&self) -> Option<(&str, &str)> {
+            Some(("product_csrf", "x-product-csrf"))
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_advertise_the_installed_csrf_transport() -> anyhow::Result<()> {
+        let mut platform = Platform::new();
+        platform.provide::<dyn SessionLayer>(Arc::new(CustomCsrf));
+        let Json(providers) = available(State(Arc::new(platform))).await;
+        let json = serde_json::to_value(providers)?;
+        assert_eq!(
+            json["csrf"],
+            serde_json::json!({"cookie": "product_csrf", "header": "x-product-csrf"})
+        );
+        assert_eq!(json["oidcLogoutPost"], true);
+        assert_eq!(json["credentialsChangeEndsSession"], true);
+        Ok(())
     }
 }
